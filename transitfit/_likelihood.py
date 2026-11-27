@@ -97,140 +97,81 @@ class LikelihoodCalculator:
                 return ln_likelihood
             
     def find_period_integration(self,params):
-        times_last=np.empty(0)
-        times_first=np.empty(0)
-        for i in np.ndindex(self.lightcurves.shape):
+        """
+        Propagates the Taylor-expanded ephemeris from the first epoch to every
+        light curve.
 
-            if self.lightcurves[i] is not None:
-                times_last=np.append(times_last,self.lightcurves[i].times[-1])
-                times_first=np.append(times_first,self.lightcurves[i].times[0])
+        P and t0 are global (1, 1, 1) ParamArrays, so the per-light-curve
+        values are stored in ``self._lc_P``, ``self._lc_t0`` and
+        ``params['tau']`` (all keyed by the light curve index) rather than
+        being written back into ``params['P']``/``params['t0']``.
 
-        
-        self.P=deepcopy(params['P'][i])
-        self.p_prime=params['p_prime'][i]
-        self.t0=deepcopy(params['t0'][i])
-        #params['P']=np.zeros_like(self.lightcurves)
-        #params['t0']=np.zeros_like(self.lightcurves)
-        params['tau']=np.zeros_like(self.lightcurves)
+        Returns
+        -------
+        params : dict
+            The parameter dictionary, with ``'tau'`` added.
+        or (None, penalty) if the ephemeris could not be propagated.
+        """
+        lc_idx = [i for i in np.ndindex(self.lightcurves.shape)
+                  if self.lightcurves[i] is not None]
 
-
+        first = lc_idx[0]
+        P0 = float(params['P'][first])
+        t0_ref = float(params['t0'][first])
+        self.p_prime = params['p_prime'][first]
         try:
-            self.p_dprime=params['p_dprime'][i]
+            self.p_dprime = params['p_dprime'][first]
         except KeyError:
-            self.p_dprime=0
-        
+            self.p_dprime = 0
+        if self.p_dprime is None:
+            self.p_dprime = 0
 
-        # We calculate t01 which is time of conjucntion for the first lightcurve. helpful when the given t0 is not the first time of conjuction.
-        self.t0_first=np.min(times_last)-((np.min(times_last)-self.t0)%self.P)
-        
-        self.times_last=times_last#-self.t0_first
-        #self.initial_guess_epochs=np.array(self.times_last//self.P,dtype=int)
-        #self.initial_guess_epochs-=self.initial_guess_epochs[0]
-        #self.initial_guess_epochs+=1
+        # Epoch number of each light curve, relative to t0_ref, from the
+        # mid-time of the data. A linear guess is sufficient to pick the epoch
+        # since TTVs are much smaller than P.
+        mid_times = np.array([np.mean(self.lightcurves[i].times) for i in lc_idx])
+        epochs = np.round((mid_times - t0_ref) / P0).astype(int)
 
-        period_all=np.array([self.P])
-        t0_all = np.array([self.t0_first])
+        # The Taylor expansion is about the earliest epoch in the data
+        min_epoch = int(epochs.min())
+        self.t0_first = t0_ref + min_epoch * P0
+        epochs = epochs - min_epoch
+        max_epoch = int(epochs.max())
 
-        t_start=0
-        initial_guess_epochs=np.array((times_last-self.t0_first)//self.P,dtype=int)
-        
-        # Check if 'tau' key exists in params, if not, create it
-        if 'tau' not in params:
-            # Initialize 'tau' with the same structure as other parameter arrays
-            params['tau'] = deepcopy(params['P'])
+        # Step the ephemeris forward one epoch at a time
+        P_at = np.empty(max_epoch + 1)
+        t0_at = np.empty(max_epoch + 1)
+        tau_at = np.empty(max_epoch + 1)
+        P_at[0] = P0
+        t0_at[0] = self.t0_first
+        tau_at[0] = P0
 
-        lc_indices = {}
-        idx=0
-        for i in np.ndindex(self.lightcurves.shape):
-            if self.lightcurves[i] is not None:
-                if idx==0:
-                    params['tau'][i] = self.P
-                    params['P'][i] = self.P
-                    params['t0'][i] = self.t0_first
-                lc_indices[initial_guess_epochs[idx]] = i
-                idx += 1
+        P_current = P0
+        t_start = 0.
+        for n in range(1, max_epoch + 1):
+            tau = get_time_duration(self.p_prime, self.p_dprime, P_current, t_start)
 
-        
-        indx=1
-        for i in range(1,max(initial_guess_epochs)+1):
-            tau=get_time_duration(self.p_prime,self.p_dprime,self.P,t_start)
-
-            if tau is None:
-                return None, (max(initial_guess_epochs)-i)
-            
-            if tau>2*self.P or tau<.5*self.P:
-                return None, (max(initial_guess_epochs)-i)
+            if tau is None or tau > 2*P_current or tau < .5*P_current:
+                return None, (max_epoch - n + 1)
 
             # The period at the next epoch
-            P_new=taylor_series(self.P,self.p_prime,self.p_dprime,tau,t_start)
-            self.P=P_new
-            t_start+=tau
+            P_current = taylor_series(P_current, self.p_prime, self.p_dprime, tau, t_start)
+            t_start += tau
 
-            if i in initial_guess_epochs:
-                idx_lc=lc_indices[initial_guess_epochs[indx]]
-                params['P'][idx_lc]=P_new
-                params['t0'][idx_lc]=t_start+self.t0_first
-                params['tau'][idx_lc] = tau
-                indx+=1
+            P_at[n] = P_current
+            t0_at[n] = t_start + self.t0_first
+            tau_at[n] = tau
 
-                
-            period_all=np.append(period_all,P_new)
-            t0_all=np.append(t0_all,t_start+self.t0_first)
-            
+        params['tau'] = np.full(self.lightcurves.shape, None, object)
+        self._lc_P = {}
+        self._lc_t0 = {}
+        for k, i in enumerate(lc_idx):
+            n = epochs[k]
+            self._lc_P[i] = P_at[n]
+            self._lc_t0[i] = t0_at[n]
+            params['tau'][i] = tau_at[n]
 
-        if len(t0_all)==0:
-            return None, (max(initial_guess_epochs))
-        """while condition:
-            # The time duration between the current and the next epoch
-            tau=get_time_duration(self.p_prime,self.p_dprime,self.P,t_start)
-
-            # The period at the next epoch
-            P_new=taylor_series(period_all[-1],self.p_prime,self.p_dprime,tau)
-            self.P=P_new
-
-            period_all=np.append(period_all,P_new)
-
-            #period_all=np.append(period_all,taylor_series(self.P, self.p_prime, 0, t_start))
-            t_start+=tau
-            t0_all=np.append(t0_all,t_start+self.t0_first)
-            
-            
-            if t0_all[-1]>self.times_last[-1]:#+self.t0_first:
-                condition=False"""
-        #breakpoint()
-        #if len(t0_all)<max(self.initial_guess_epochs):
-        #   return -1e9
-
-        #period_all=np.append(period_all,taylor_series(self.P, self.p_prime, 0, t_start))
-        #period_all=(period_all[:-1]+period_all[1:])/2
-
-        
-
-        """for i in np.ndindex(self.lightcurves.shape):
-
-            if self.lightcurves[i] is not None:
-                #find_id=t0_all-self.lightcurves[i].times[-1]
-                #if len(find_id[find_id<=0])==0:
-                #    return None, (max(initial_guess_epochs)-i)
-                #id=np.argmax(find_id[find_id<=0])
-                #try:
-                id=int((self.lightcurves[i].times[-1]-self.t0_first)//params['P'][i])
-                #except OverflowError:
-                #    return None, (max(initial_guess_epochs))
-
-                params['P'][i]=period_all[id]
-                params['t0'][i]=t0_all[id]
-
-                # Store the period at this epoch
-                if id==0:
-                    params['tau'][i] = period_all[id]
-                else:
-                    params['tau'][i] = t0_all[id] - t0_all[id-1]"""
-        
         return params
-        
-            
-
 
     def find_period_ttv(self,params):
         times_last=np.empty(0)
@@ -307,6 +248,14 @@ class LikelihoodCalculator:
 
             if self.lightcurves[i] is not None:
 
+                # The ephemeris for this light curve
+                if self.fit_ttv_taylor:
+                    t0_i = self._lc_t0[i]
+                    P_i = self._lc_P[i]
+                else:
+                    t0_i = params['t0'][i]
+                    P_i = params['P'][i]
+
                 # GENERATE THE MODEL LIGHT CURVE
 
                 # Convert the LDC q values to u:
@@ -314,8 +263,8 @@ class LikelihoodCalculator:
 
                 # Need to update the parameters
                 self.update_params(tidx, fidx, eidx,
-                                   params['t0'][i],
-                                   params['P'][i],
+                                   t0_i,
+                                   P_i,
                                    params['rp'][i],
                                    params['a'][i],
                                    params['inc'][i],
@@ -331,8 +280,8 @@ class LikelihoodCalculator:
                 if self.fit_ttv_taylor:
                     model = deepcopy(self.batman_models[i])
                     _time=model.t
-                    shift=get_shift_in_time_due_to_ttv(_time-params['t0'][i],params['p_prime'][i],params['p_dprime'][i],params['P'][i], params['t0'][i]-self.t0_first, params['tau'][i])  
-                    if abs(max(shift))>params['P'][i]:
+                    shift=get_shift_in_time_due_to_ttv(_time-t0_i,params['p_prime'][i],self.p_dprime,P_i, t0_i-self.t0_first, params['tau'][i])
+                    if np.max(np.abs(shift))>P_i:
                         total_chi2 += 1e7
 
                     #fraction=(_time-model.t0)/self.P
@@ -355,9 +304,9 @@ class LikelihoodCalculator:
                     d = None
                                     
                 try:
-                    d_new=[*d,params['t0'][i],params['P'][i]]
+                    d_new=[*d,t0_i,P_i]
                 except TypeError:
-                    d_new=[d,params['t0'][i],params['P'][i]]
+                    d_new=[d,t0_i,P_i]
 
                 if self.priors.normalise:
                     norm = params['norm'][i]
@@ -386,6 +335,7 @@ class LikelihoodCalculator:
                         #if isinstance(params['escale'], Iterable):
                         fn = params['escale'][i]
                         sn_sq = np.power(err,2) + np.power(fn*model_flux,2)
+                        # -2 ln L for a Gaussian with variance sn_sq
                         total_chi2 += np.sum((np.power((model_flux - detrended_flux),2) / sn_sq) + np.log(2*np.pi*sn_sq))
                     
                     else:
@@ -396,7 +346,9 @@ class LikelihoodCalculator:
         #print(params)
         #print(- total_chi2)
         #return - sum(all_chi2)
-        return - total_chi2
+        # ln L = -chi2/2 for Gaussian errors. total_chi2 is -2 ln L (up to a
+        # constant), so the log-likelihood is half of it.
+        return - 0.5 * total_chi2
 
     def update_params(self, telescope_idx, filter_idx, epoch_index, t0=None,
                       P=None, rp=None, a=None, inc=None, ecc=None, w=None,

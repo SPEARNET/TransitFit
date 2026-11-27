@@ -367,9 +367,9 @@ class LightCurve:
         #times = self.times - ((self.times - (t0 + period/2))//period) * period - ttv_term
         phase = self.get_phases(t0, period)
 
-        n = (self.times - (t0 - 0.5*period))//period
-
-        times = base_t0 + period * (phase + n)# - 0.5)
+        # Place every point within half a period of base_t0. phase is in
+        # [-0.5, 0.5) relative to t0, so this removes the epoch number.
+        times = base_t0 + period * phase
 
         return LightCurve(times, self.flux, self.errors, self.telescope_idx,
                           self.filter_idx, self.epoch_idx, self.curve_labels,
@@ -603,7 +603,7 @@ class LightCurve:
 
             bin_err = self.errors[mask]
 
-            if len(bin_flux > 0):
+            if len(bin_flux) > 0:
                 if residuals is not None:
                     bin_residuals = residuals[mask]
                     binned_residuals[i] = np.average(bin_residuals, weights=1/(bin_err**2))

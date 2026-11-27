@@ -35,8 +35,13 @@ class NthOrderDetrendingFunction:
         
         t0=args[-2]
         p=args[-1]
-        # We calculate t01 which is time of conjucntion for the particular lightcurve. 
-        t01=np.max(lightcurve.times)-((np.max(lightcurve.times)-t0)%p)
+        # t01 is the time of conjunction nearest the middle of this light
+        # curve. Using the nearest conjunction (rather than the last one
+        # before the end of the data) means t01 does not jump by a whole
+        # period when the data end before mid-transit or when t0 moves past
+        # the end of the data during sampling.
+        t_mid = 0.5 * (np.min(lightcurve.times) + np.max(lightcurve.times))
+        t01 = t0 + np.round((t_mid - t0) / p) * p
         #times = lightcurve.times-np.mean(lightcurve.times)
         times = lightcurve.times-t01
 
