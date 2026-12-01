@@ -1505,7 +1505,7 @@ class OutputHandler:
             # SAVE THE PLOT
             fig.savefig(os.path.join(folder, fname), bbox_inches='tight', dpi=300)
 
-            plt.close()
+            plt.close(fig)
 
 
 class Results:

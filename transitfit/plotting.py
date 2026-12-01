@@ -251,7 +251,7 @@ def plot_individual_lightcurves(lightcurves, priorinfo, results,
 
             fig.savefig(os.path.join(folder_path, fname), bbox_inches='tight')
 
-            plt.close()
+            plt.close(fig)
 
 
 def quick_plot(lightcurve, fname, folder_path, t0=None, period=None):
@@ -289,6 +289,7 @@ def quick_plot(lightcurve, fname, folder_path, t0=None, period=None):
 
         fig.savefig(os.path.join(folder_path, fname),
                     bbox_inches='tight')
+        plt.close(fig)
 
         return
 
@@ -320,6 +321,7 @@ def quick_plot(lightcurve, fname, folder_path, t0=None, period=None):
 
     fig.savefig(os.path.join(folder_path, fname),
                 bbox_inches='tight')
+    plt.close(fig)
 
 
 def plot_from_file(path, phase_plot=True, folder_path='./plots',
@@ -409,4 +411,4 @@ def plot_from_file(path, phase_plot=True, folder_path='./plots',
 
     fig.savefig(save_path, bbox_inches='tight')
 
-    plt.close()
+    plt.close(fig)
