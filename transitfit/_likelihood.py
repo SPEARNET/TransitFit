@@ -322,7 +322,9 @@ class LikelihoodCalculator:
                 # otherwise we impose a large penalty to the chi2 value
                 # This avoids a situation where the models try
                 # to completely flatten the light curves, which is wrong!
-                if np.isclose(model_flux, 1, atol=0., rtol = 1.e-7).all():
+                # Same test as np.isclose(model_flux, 1, atol=0, rtol=1e-7).all(),
+                # without isclose's per-call overhead
+                if np.all(np.abs(model_flux - 1) <= 1.e-7):
                     total_chi2 += 1e7
                     # Ensures that transit models with depths down to 1e-7 are not penalised. 
                     # This allows for the fact that folded data could be quite sensitive!
