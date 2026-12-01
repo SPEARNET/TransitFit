@@ -8,6 +8,8 @@ from copy import deepcopy
 import os, csv
 import traceback
 import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
+import psutil
 import pandas as pd
 from collections.abc import Iterable
 import time
@@ -634,7 +636,7 @@ class Retriever:
         Runs full retrieval with no folding/batching etc. Just a straight
         forward dynesty run.
         """
-        self.dynesty_procs= np.amin([n_procs,mp.cpu_count()])
+        self.dynesty_procs = _cap_procs_by_memory(int(np.amin([n_procs, mp.cpu_count()])))
         priors, lightcurves = self._get_priors_and_curves(
             self.all_lightcurves,
             ld_fit_method,
@@ -775,28 +777,18 @@ class Retriever:
             for bi, batch in enumerate(batches)
         ]
 
-        # with mp.Pool(processes=n_procs) as pool:
-        # Cap n_procs so as not to exceed the number of cpus needed or the max number available, whichever is smaller
-        # Modification to speed up processes when num-batches<n_procs.
-        n_procs = np.amin([n_procs,mp.cpu_count()])
-        # If the number of batches is smaller than the number of cores
-        # to be used, it provides the additional cores to dynesty for 
-        # multiprocessing
-        if len(batches)==1:
-            self.dynesty_procs = n_procs
-        else:
-            self.dynesty_procs = 1
-        n_procs = np.amin([n_procs,len(batches),mp.cpu_count()])
-        if n_procs > 1:
-            print('TransitFit is spawning n_procs = {:d} processes. Dynesty output might look scrambled!'.format(n_procs))
-
-            pool = mp.Pool(n_procs,maxtasksperchild=1000)
-            # Run the pool!
-            # batch_run_results = [pool.map_async(_run_batch, i) for i in mp_input]
-            batch_run_results = pool.map(_run_batch, mp_input)
-            pool.close()
-            pool.join()
-            
+        # Share the cores between the batches. Each batch runs in its own
+        # process and gets n_procs // n_workers cores for its dynesty pool,
+        # so all n_procs cores are used even when there are only a few
+        # batches.
+        n_procs = _cap_procs_by_memory(int(np.amin([n_procs, mp.cpu_count()])))
+        n_workers, self.dynesty_procs = _share_procs(n_procs, len(batches))
+        if n_workers > 1:
+            print('TransitFit is running {:d} batches in parallel, with {:d} cores each. Dynesty output might look scrambled!'.format(n_workers, self.dynesty_procs))
+            # ProcessPoolExecutor workers are not daemonic, so each batch
+            # can start its own dynesty worker pool.
+            with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                batch_run_results = list(pool.map(_run_batch, mp_input))
         else: # For easy debugging, removing the case of multiprocessing when using only 1 CPU.
             batch_run_results=[_run_batch(mpinps) for mpinps in mp_input]
 
@@ -872,50 +864,55 @@ class Retriever:
         lightcurve_list = []
 
         print("Running pre-folding retrievals:")
-        # Now run the batches for each filter
+        # Set up the pre-folding retrieval for each filter. The filters are
+        # independent, so they can run at the same time.
+        filter_jobs = []
         for fi, filter_batches in enumerate(prefolded_batches):
-            print("Filter {} of {}".format(fi + 1, self.n_filters))
-
-            # Make a bunch of paths etc for saving the partial results
-            filter_output_folder = os.path.join(
-                output_folder, "filter_{}_parameters".format(fi)
-            )
-            filter_summary = "filter_{}_summary.csv".format(fi)
-            filter_full_output = "filter_{}_full_output.csv".format(fi)
-            filter_lightcurve_folder = os.path.join(
-                lightcurve_folder, "filter_{}_curves".format(fi)
-            )
-            filter_plots_folder = os.path.join(
-                plot_folder, "filter_{}_plots".format(fi)
-            )
-
-            results, priors, lightcurves = self._run_batched_retrieval(
-                self.all_lightcurves,
-                filter_batches,
-                ld_fit_method,
-                detrend,
-                normalise,
-                maxiter,
-                maxcall,
-                sample,
-                nlive,
-                dlogz,
+            filter_jobs.append(dict(
+                lightcurves=self.all_lightcurves,
+                batches=filter_batches,
+                ld_fit_method=ld_fit_method,
+                detrend=detrend,
+                normalise=normalise,
+                maxiter=maxiter,
+                maxcall=maxcall,
+                sample=sample,
+                nlive=nlive,
+                dlogz=dlogz,
                 full_return=True,
-                output_folder=filter_output_folder,
-                summary_file=filter_summary,
-                full_output_file=filter_full_output,
-                lightcurve_folder=filter_lightcurve_folder,
+                # Make a bunch of paths etc for saving the partial results
+                output_folder=os.path.join(output_folder, "filter_{}_parameters".format(fi)),
+                summary_file="filter_{}_summary.csv".format(fi),
+                full_output_file="filter_{}_full_output.csv".format(fi),
+                lightcurve_folder=os.path.join(lightcurve_folder, "filter_{}_curves".format(fi)),
                 plot=plot,
-                plot_folder=filter_plots_folder,
+                plot_folder=os.path.join(plot_folder, "filter_{}_plots".format(fi)),
                 marker_color=marker_color,
                 line_color=line_color,
                 bound=bound,
                 filter_idx=fi,
                 walks=walks,
                 slices=slices,
-                n_procs=n_procs,
-            )
+            ))
 
+        # Share the cores between the filters, and within each filter
+        # between its batches
+        n_procs = _cap_procs_by_memory(int(np.amin([n_procs, mp.cpu_count()])))
+        n_filter_workers, procs_per_filter = _share_procs(n_procs, len(filter_jobs))
+
+        if n_filter_workers > 1:
+            print('Running the pre-folding retrievals for {:d} filters in parallel, with {:d} cores each.'.format(n_filter_workers, procs_per_filter))
+            with ProcessPoolExecutor(max_workers=n_filter_workers) as pool:
+                futures = [pool.submit(self._run_batched_retrieval, n_procs=procs_per_filter, **job)
+                           for job in filter_jobs]
+                filter_run_results = [f.result() for f in futures]
+        else:
+            filter_run_results = []
+            for fi, job in enumerate(filter_jobs):
+                print("Filter {} of {}".format(fi + 1, self.n_filters))
+                filter_run_results.append(self._run_batched_retrieval(n_procs=n_procs, **job))
+
+        for results, priors, lightcurves in filter_run_results:
             results_list.append(results)
             priors_list.append(priors)
             lightcurve_list.append(lightcurves)
@@ -2114,6 +2111,44 @@ class Retriever:
         unique_indices = self._get_unique_indices(subset_indices)
 
         return unique_indices[subset_index]
+
+
+# Rough memory use of one TransitFit worker process, in GB. A dynesty worker
+# uses about 0.3 GB, nearly all of it imported modules. A batch process peaks
+# at about 1.2 GB while it draws its corner plot (25 parameters).
+WORKER_MEMORY_GB = 1.0
+
+
+def _cap_procs_by_memory(n_procs, gb_per_proc=WORKER_MEMORY_GB):
+    """
+    Caps the number of worker processes so that they fit in the memory that
+    is currently available, leaving 10% of it free.
+    """
+    try:
+        available_gb = psutil.virtual_memory().available / 1024**3
+    except Exception:
+        return n_procs
+    cap = max(1, int(0.9 * available_gb // gb_per_proc))
+    if cap < n_procs:
+        print('Only {:.1f} GB of memory is available: using {:d} processes rather than {:d}.'.format(available_gb, cap, n_procs))
+        return cap
+    return n_procs
+
+
+def _share_procs(n_procs, n_tasks):
+    """
+    Splits n_procs cores between n_tasks independent tasks.
+
+    Returns
+    -------
+    n_workers : int
+        How many tasks to run at once
+    procs_per_task : int
+        How many cores each running task can use
+    """
+    n_procs = max(1, int(n_procs))
+    n_workers = max(1, min(n_procs, int(n_tasks)))
+    return n_workers, max(1, n_procs // n_workers)
 
 
 # External definition of running retrieval on a batch. Exists for
