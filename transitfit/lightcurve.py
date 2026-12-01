@@ -310,12 +310,16 @@ class LightCurve:
         if self.detrend and d is not None:
             detrended_flux = self.detrending_function(self, *d_new)
         else:
-            detrended_flux = deepcopy(self.flux)
-        detrended_errors = deepcopy(self.errors)
+            detrended_flux = np.array(self.flux, dtype=float)
 
+        # The products below make new arrays, so only copy the errors when
+        # they are not rescaled. (np.array copies; deepcopy is much slower
+        # and this is called on every likelihood evaluation.)
         if self.normalise or force_normalise:
             detrended_flux *= norm
-            detrended_errors *= norm
+            detrended_errors = self.errors * norm
+        else:
+            detrended_errors = np.array(self.errors, dtype=float)
 
         return detrended_flux, detrended_errors
 

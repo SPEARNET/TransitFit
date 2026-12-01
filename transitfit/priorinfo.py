@@ -879,18 +879,18 @@ class PriorInfo:
             # First we initialise the entry in the results dictionary
             result[name] = self.priors[name].generate_blank_ParamArray()
 
-        initialised_params = []
+        initialised_params = set()
         # Now we add in the results
         for i, param_info in enumerate(self.fitting_params):
             name, tidx, fidx, eidx = param_info
             result[name][tidx, fidx, eidx] = array[i]
-            initialised_params.append(name)
+            initialised_params.add(name)
 
-        # If things aren't being fitted, add these in too
+        # If things aren't being fitted, add these in too. The blank and
+        # prior arrays have the same shape, so copy the whole array.
         for name in result.keys():
             if name not in initialised_params:
-                for i in np.ndindex(self.priors[name].shape):
-                    result[name][i] = self.priors[name][i]
+                result[name].array = self.priors[name].array.copy()
 
         return result
 
