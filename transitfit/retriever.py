@@ -519,10 +519,19 @@ class Retriever:
             if self.dynesty_procs>1:
                 #from pathos.multiprocessing import ProcessingPool as Pool
                 print(f"Running dynesty on {self.dynesty_procs} cores for this batch.")
-                dynesty_pool = mp.Pool(self.dynesty_procs)#,maxtasksperchild=1000)#Pool(self.dynesty_procs)
+                # Give each worker its own copy of this Retriever once, when
+                # it starts. Passing the bound methods instead would pickle
+                # the whole Retriever, light curves included, with every
+                # proposal dynesty sends to a worker.
+                _set_worker_retriever(self)
+                dynesty_pool = _worker_context().Pool(
+                    self.dynesty_procs,
+                    initializer=_set_worker_retriever,
+                    initargs=(self,),
+                )
                 sampler = NestedSampler(
-                    self._lnlike_func,
-                    self._prior_transform_func,
+                    _worker_lnlike,
+                    _worker_prior_transform,
                     n_dims,
                     bound=bound,
                     sample=sample,  # update_interval=float(n_dims),
@@ -2183,3 +2192,33 @@ def _run_batch(x):
 
     #print('The shapes are:',np.shape(results),np.shape(batch_prior),np.shape(batch_lightcurves))
     return results, batch_prior, batch_lightcurves
+
+
+# The Retriever used by the dynesty worker processes. It is set once in each
+# worker, by _set_worker_retriever, so that only a reference to the
+# module-level functions below is sent with each task.
+_WORKER_RETRIEVER = None
+
+
+def _set_worker_retriever(retriever):
+    global _WORKER_RETRIEVER
+    _WORKER_RETRIEVER = retriever
+
+
+def _worker_lnlike(cube):
+    return _WORKER_RETRIEVER._lnlike_func(cube)
+
+
+def _worker_prior_transform(cube):
+    return _WORKER_RETRIEVER._prior_transform_func(cube)
+
+
+def _worker_context():
+    """
+    Multiprocessing context for the dynesty workers. Fork, where available,
+    lets the workers share the parent's memory and needs no
+    ``if __name__ == '__main__'`` guard in the user's script.
+    """
+    if 'fork' in mp.get_all_start_methods():
+        return mp.get_context('fork')
+    return mp.get_context()
