@@ -2125,36 +2125,6 @@ class Retriever:
         return unique_indices[subset_index]
 
 
-# The Retriever used by the dynesty worker processes. It is set once in each
-# worker, by _set_worker_retriever, so that only a reference to the
-# module-level functions below is sent with each task.
-_WORKER_RETRIEVER = None
-
-
-def _set_worker_retriever(retriever):
-    global _WORKER_RETRIEVER
-    _WORKER_RETRIEVER = retriever
-
-
-def _worker_lnlike(cube):
-    return _WORKER_RETRIEVER._lnlike_func(cube)
-
-
-def _worker_prior_transform(cube):
-    return _WORKER_RETRIEVER._prior_transform_func(cube)
-
-
-def _worker_context():
-    """
-    Multiprocessing context for the dynesty workers. Fork, where available,
-    lets the workers share the parent's memory and needs no
-    ``if __name__ == '__main__'`` guard in the user's script.
-    """
-    if 'fork' in mp.get_all_start_methods():
-        return mp.get_context('fork')
-    return mp.get_context()
-
-
 # External definition of running retrieval on a batch. Exists for
 # parallelisation purposes.
 def _run_batch(x):
@@ -2222,3 +2192,33 @@ def _run_batch(x):
 
     #print('The shapes are:',np.shape(results),np.shape(batch_prior),np.shape(batch_lightcurves))
     return results, batch_prior, batch_lightcurves
+
+
+# The Retriever used by the dynesty worker processes. It is set once in each
+# worker, by _set_worker_retriever, so that only a reference to the
+# module-level functions below is sent with each task.
+_WORKER_RETRIEVER = None
+
+
+def _set_worker_retriever(retriever):
+    global _WORKER_RETRIEVER
+    _WORKER_RETRIEVER = retriever
+
+
+def _worker_lnlike(cube):
+    return _WORKER_RETRIEVER._lnlike_func(cube)
+
+
+def _worker_prior_transform(cube):
+    return _WORKER_RETRIEVER._prior_transform_func(cube)
+
+
+def _worker_context():
+    """
+    Multiprocessing context for the dynesty workers. Fork, where available,
+    lets the workers share the parent's memory and needs no
+    ``if __name__ == '__main__'`` guard in the user's script.
+    """
+    if 'fork' in mp.get_all_start_methods():
+        return mp.get_context('fork')
+    return mp.get_context()
