@@ -67,6 +67,8 @@ def setup_priors(
     lightcurves=None,
     error_scaling=False,
     fit_ttv_taylor=False,
+    p_prime=0,
+    p_dprime=0,
 ):
     """
     Factory function to initialise a PriorInfo object
@@ -99,7 +101,7 @@ def setup_priors(
     }  # ,'escale':0}
 
     if fit_ttv_taylor:
-        default_dict = {'P':P, 'p_prime':0,'p_dprime':0,'t0':t0, 'a':a, 'rp':rp, 'inc':inc, 'ecc':ecc,
+        default_dict = {'P':P, 'p_prime':p_prime,'p_dprime':p_dprime,'t0':t0, 'a':a, 'rp':rp, 'inc':inc, 'ecc':ecc,
                     'w':w, 'q0':q0, 'q1':q1, 'q2':q2, 'q3':q3, 'norm':1}
     if error_scaling:
         default_dict["escale"] = 0
@@ -185,15 +187,17 @@ class PriorInfo:
         # Dictionary containing info on all the priors
         self.priors = {}
 
+        # Local copy so the module-level list is not extended every time a
+        # PriorInfo is made
+        global_params = list(_global_params)
         if self.fit_ttv_taylor:
-            _global_params.append('p_prime')
-            _global_params.append('p_dprime')
+            global_params += ['p_prime', 'p_dprime']
 
         for key in default_dict.keys():
             # print('Param:', key)
             # Loop through each parameter and initialise the prior
 
-            if key in _global_params:
+            if key in global_params:
                 # These are global parameters
                 if key == "t0" and allow_ttv:
                     # We are fitting a separate t0 for each epoch
@@ -650,10 +654,6 @@ class PriorInfo:
             # Now if we are coupling across wavelength we must initialise PyLDTK
 
             print('Initialising LDTK. If stuck here, please check the cache path')
-            self.ld_handler.initialise_ldtk(host_T, host_logg, host_z, filters,
-                                            self.limb_dark,
-                                            n_samples, do_mc, cache_path,
-                                            ldtk_uncertainty_multiplier)
 
             self.ld_handler.initialise_ldtk(
                 host_T,
@@ -694,7 +694,14 @@ class PriorInfo:
             trust the stellar atmosphere models used to create the profiles.)
         """
 
-        df = pd.read_csv(priors_file)
+        if isinstance(priors_file, pd.DataFrame):
+            df = priors_file.copy()
+        elif isinstance(priors_file, str):
+            df = pd.read_csv(priors_file)
+        else:
+            # A list of [Parameter, Distribution, Input_A, Input_B, Filter]
+            df = pd.DataFrame(list(priors_file),
+                              columns=["Parameter", "Distribution", "Input_A", "Input_B", "Filter"])
 
         # Store some useful information
         self.fit_ld = True
@@ -704,52 +711,61 @@ class PriorInfo:
         self._do_ld_mc = False
         self._ld_cache_path = None
 
-        ldc_priors = df[df["Parameter"].isin(["q0", "q1", "q2", "q3"])]
-        if len(ldc_priors)  < len(self.limb_dark_coeffs):
-            ldc_priors = df[df["Parameter"].isin(["u0", "u1","u2","u3"])]
-            if len(ldc_priors) < len(self.limb_dark_coeffs):
-                print(len(ldc_priors),len(self.limb_dark_coeffs),ldc_priors,self.limb_dark_coeffs)
-                #breakpoint()
+        n_coeffs = len(self.limb_dark_coeffs)
+        q_names = ["q{}".format(k) for k in range(n_coeffs)]
+        u_names = ["u{}".format(k) for k in range(n_coeffs)]
+
+        def _rows_for(names, filt):
+            # Rows for this filter, in the canonical order q0, q1, ...
+            sub = df[df["Parameter"].isin(names) & (df["Filter"] == filt)]
+            rows = []
+            for name in names:
+                match = sub[sub["Parameter"] == name]
+                if len(match) == 0:
+                    return None
+                rows.append(match.iloc[0])
+            return rows
+
+        # Set up fitting for each LDC. fi is the filter index within this
+        # PriorInfo, i is the global filter index used in the priors file.
+        for fi, i in enumerate(filter_indices):
+            q_rows = _rows_for(q_names, i)
+            if q_rows is not None:
+                for ldc, name in enumerate(self.limb_dark_coeffs):
+                    row = q_rows[ldc]
+                    if str(row["Distribution"]).strip().lower() in ["uniform", "unif", "u"]:
+                        self.add_uniform_fit_param(
+                            name, float(row["Input_A"]), float(row["Input_B"]),
+                            filter_idx=fi)
+                    else:
+                        self.add_gaussian_fit_param(
+                            name, float(row["Input_A"]),
+                            float(row["Input_B"])*ldtk_uncertainty_multiplier,
+                            filter_idx=fi)
+                continue
+
+            u_rows = _rows_for(u_names, i)
+            if u_rows is None:
                 raise ValueError(
-                    "The priors file must contain at least q0 and q1 or u0 and u1"
-                )
+                    "The priors file must contain {} or {} for filter {}".format(
+                        q_names, u_names, i))
 
-            for i in filter_indices:
-                ldc_vals = ldc_priors[ldc_priors["Filter"] == i]
-                rows=[r for r in ldc_vals.index]
-                if ldc_vals["Distribution"].iloc[0] == "uniform":
-                    u_val = (ldc_vals["Input_A"].to_numpy(dtype=float)+ldc_vals["Input_B"].to_numpy(dtype=float))/2
-                    u_val_err = (ldc_vals["Input_B"].to_numpy(dtype=float)-ldc_vals["Input_A"].to_numpy(dtype=float))/2
-                    ldc_vals.at[0,"Distribution"] = "gaussian"
+            # Convert u priors to Gaussian priors on q. A uniform prior is
+            # approximated by its centre and half-width.
+            u_val, u_err = [], []
+            for row in u_rows:
+                a, b = float(row["Input_A"]), float(row["Input_B"])
+                if str(row["Distribution"]).strip().lower() in ["uniform", "unif", "u"]:
+                    u_val.append((a + b)/2)
+                    u_err.append((b - a)/2)
                 else:
-                    u_val = ldc_vals["Input_A"].to_numpy(dtype=float)
-                    u_val_err = ldc_vals["Input_B"].to_numpy(dtype=float)
-                q, q_err = self.ld_handler.convert_utoq_with_errors(u_val, u_err=u_val_err)
-                ldc_priors.loc[rows,"Input_A"] = q
-                ldc_priors.loc[rows,"Input_B"] = q_err
-
-        #breakpoint()
-        # Set up fitting for each LDC
-        fi=0
-        for i in filter_indices:
-            ldc_vals = ldc_priors[ldc_priors["Filter"] == i]
-            if ldc_vals["Distribution"].iloc[0] == "gaussian":
-                for ldc, name in enumerate(self.limb_dark_coeffs):
-                    self.add_gaussian_fit_param(
-                        name,
-                        ldc_vals["Input_A"].iloc[ldc],
-                        ldc_vals["Input_B"].iloc[ldc]*ldtk_uncertainty_multiplier,
-                        filter_idx=fi,
-                    )
-            else:
-                for ldc, name in enumerate(self.limb_dark_coeffs):
-                    self.add_uniform_fit_param(
-                        name,
-                        ldc_vals["Input_A"].iloc[ldc],
-                        ldc_vals["Input_B"].iloc[ldc],
-                        filter_idx=i,
-                    )
-            fi+=1
+                    u_val.append(a)
+                    u_err.append(b)
+            q, q_err = self.ld_handler.convert_utoq_with_errors(u_val, u_err)
+            for ldc, name in enumerate(self.limb_dark_coeffs):
+                self.add_gaussian_fit_param(
+                    name, q[ldc], q_err[ldc]*ldtk_uncertainty_multiplier,
+                    filter_idx=fi)
 
     def fit_normalisation(self, lightcurves, normalise_limits):
         """

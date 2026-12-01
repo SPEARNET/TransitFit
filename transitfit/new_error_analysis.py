@@ -54,7 +54,7 @@ def get_error_from_binned_lkl(chosen_sample, best,logl, weighted_uncertainties=T
     return err, err
 
 
-def make_dict(val_dict, key, vals, logl=None):
+def make_dict(val_dict, key, vals, logl=None, weights=None):
     """makes dictionary using the given values. if the key already 
     exists, then the values get appended. 
 
@@ -67,10 +67,16 @@ def make_dict(val_dict, key, vals, logl=None):
         val_dict[key] = np.ndarray.flatten(np.append(val_dict[key], vals))
         if logl is not None:
             val_dict[key+'_logl'] = np.ndarray.flatten(np.append(val_dict[key+'_logl'], logl))
+        if weights is not None:
+            # Stored alongside the samples so that samples and weights stay
+            # aligned when several result files are combined.
+            val_dict[key+'_weights'] = np.ndarray.flatten(np.append(val_dict[key+'_weights'], weights))
     else:
         val_dict[key] = np.ndarray.flatten(vals)
         if logl is not None:
             val_dict[key+'_logl'] = np.ndarray.flatten(logl)
+        if weights is not None:
+            val_dict[key+'_weights'] = np.ndarray.flatten(weights)
 
     
     return val_dict
@@ -275,7 +281,7 @@ def get_asymmetric_errors_updated(folder, weighted_uncertainties=True):
                     par=order[0]+'_-_'+check_index(order[2])+'_-'
                 else:
                     par=order[0]+'_'+check_index(order[1])+'_'+check_index(order[2])+'_'+check_index(order[3])
-                values=make_dict(values, par, samples[:, o], logl)
+                values=make_dict(values, par, samples[:, o], logl, weights)
 
     # Check folded mode:
     folded_files=glob.glob(folder+"*_parameters/quicksaves/*results.pkl")
@@ -302,7 +308,7 @@ def get_asymmetric_errors_updated(folder, weighted_uncertainties=True):
                 else:
                     par=order[0]+'_'+check_index(order[1])+'_'+check_index(order[2])+'_'+check_index(order[3])
                 if par in more_params:
-                    values=make_dict(values, par, samples[:, o], logl)
+                    values=make_dict(values, par, samples[:, o], logl, weights)
             
     lower_errors=[]
     upper_errors=[]
@@ -318,7 +324,9 @@ def get_asymmetric_errors_updated(folder, weighted_uncertainties=True):
         #if weighted_uncertainties:
         #    # weights=find_avg_binned_likelihood(samples, logl,num_bins=1000)
         #else:
-        if not weighted_uncertainties:
+        if weighted_uncertainties:
+            weights=values[p+'_weights']
+        else:
             weights=np.ones_like(samples)
         try:
             le,ue=get_quantiles_on_best_val(samples,weights, best)

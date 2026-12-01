@@ -64,120 +64,70 @@ class OutputHandler:
                 self.global_params.append(param[0])
 
     def find_period_ttv_integration(self, all_lightcurves):
-        times_last=np.empty(0)
-        #times_first=np.empty(0)
-        for i in np.ndindex(all_lightcurves.shape):
+        """
+        Propagates the best-fit Taylor-expanded ephemeris to every light curve.
 
-            if all_lightcurves[i] is not None:
-                times_last=np.append(times_last,all_lightcurves[i].times[-1])
-                #times_first=np.append(times_first,self.lightcurves[i].times[0])
+        best_model['P'] and best_model['t0'] are global, so they are replaced
+        here by arrays with the shape of the light curve array holding the
+        (value, error) for each light curve. This mirrors
+        LikelihoodCalculator.find_period_integration.
+        """
+        if self.params_shifted_ttv:
+            # Already propagated - doing it again would expand about the
+            # wrong epoch.
+            return
 
-        
-        self.P=self.best_model['P'][i][0]
-        self.p_prime=self.best_model['p_prime'][i][0]
+        lc_idx = [i for i in np.ndindex(all_lightcurves.shape)
+                  if all_lightcurves[i] is not None]
+        first = lc_idx[0]
+
+        P_entry = self.best_model['P'][first]
+        t0_entry = self.best_model['t0'][first]
+        P0 = float(P_entry[0])
+        t0_ref = float(t0_entry[0])
+        self.P = P0
+        self.p_prime = self.best_model['p_prime'][first][0]
         try:
-            self.p_dprime=self.best_model['p_dprime'][i][0]
-        except KeyError:
-            self.p_dprime=0
-        self.t0=self.best_model['t0'][i][0]
+            self.p_dprime = self.best_model['p_dprime'][first][0]
+        except (KeyError, TypeError):
+            self.p_dprime = 0
+        if self.p_dprime is None:
+            self.p_dprime = 0
+        self.t0 = t0_ref
 
-        #self.best_model['P']=np.zeros_like(all_lightcurves, dtype=[('values', 'f8'), ('error', 'f8')])
-        #self.best_model['t0']=np.zeros_like(all_lightcurves, dtype=[('values', 'f8'), ('error', 'f8')])
-        self.best_model['tau']=np.zeros_like(all_lightcurves)
+        mid_times = np.array([np.mean(all_lightcurves[i].times) for i in lc_idx])
+        epochs = np.round((mid_times - t0_ref) / P0).astype(int)
+        min_epoch = int(epochs.min())
+        self.t0_first = t0_ref + min_epoch * P0
+        epochs = epochs - min_epoch
+        max_epoch = int(epochs.max())
 
-        # We calculate t01 which is time of conjucntion for the first lightcurve. helpful when the given t0 is not the first time of conjuction.
-        self.t0_first=np.min(times_last)-((np.min(times_last)-self.t0)%self.P)
-        
-        self.times_last=times_last#-self.t0_first
-        #self.initial_guess_epochs=np.array(self.times_last//self.P,dtype=int)
-        #self.initial_guess_epochs-=self.initial_guess_epochs[0]
-        #self.initial_guess_epochs+=1
-
-        period_all=np.array([self.P])
-        t0_all = np.array([self.t0_first])
-
-        t_start=0
-
-        ####
-        initial_guess_epochs = np.array((self.times_last-self.t0_first)//self.P, dtype=int)
-        # Check if 'tau' key exists in params, if not, create it
-        if 'tau' not in self.best_model:
-            # Initialize 'tau' with the same structure as other parameter arrays
-            self.best_model['tau']=np.zeros_like(all_lightcurves)
-        
-        lc_indices={}
-        idx=0
-        for i in np.ndindex(all_lightcurves.shape):
-            if all_lightcurves[i] is not None:
-                if idx==0:
-                    self.best_model['P'][i]=(self.P, self.best_model['P'][i][1])
-                    self.best_model['t0'][i]=(self.t0_first, self.best_model['t0'][i][1])
-                    self.best_model['tau'][i] = self.P
-
-                lc_indices[initial_guess_epochs[idx]]=i
-                idx+=1
-
-        indx = 1
-        for i in range(1, max(initial_guess_epochs)+1):
-            tau = get_time_duration(self.p_prime, self.p_dprime, self.P, t_start)
-
-            P_new = taylor_series(self.P, self.p_prime, self.p_dprime, tau, t_start)
-            self.P=P_new
+        P_at = [P0]
+        t0_at = [self.t0_first]
+        tau_at = [P0]
+        P_current = P0
+        t_start = 0.
+        for n in range(1, max_epoch + 1):
+            tau = get_time_duration(self.p_prime, self.p_dprime, P_current, t_start)
+            P_current = taylor_series(P_current, self.p_prime, self.p_dprime, tau, t_start)
             t_start += tau
-            if i in initial_guess_epochs:
-                idx_lc=lc_indices[initial_guess_epochs[indx]]
-                self.best_model['P'][idx_lc]=(P_new,self.best_model['P'][idx_lc][1])
-                self.best_model['t0'][idx_lc]=(t_start + self.t0_first,self.best_model['t0'][idx_lc][1])
-                self.best_model['tau'][idx_lc] = tau
-                indx += 1
-            period_all = np.append(period_all, P_new)
-            t0_all = np.append(t0_all, t_start + self.t0_first)
-            
+            P_at.append(P_current)
+            t0_at.append(t_start + self.t0_first)
+            tau_at.append(tau)
 
-        #####
-        """condition=True
-        while condition:
-            # The time duration between the current and the next epoch
-            tau=get_time_duration(self.p_prime,self.p_dprime,self.P,t_start)
+        new_P = np.full(all_lightcurves.shape, None, object)
+        new_t0 = np.full(all_lightcurves.shape, None, object)
+        new_tau = np.full(all_lightcurves.shape, None, object)
+        for k, i in enumerate(lc_idx):
+            n = epochs[k]
+            new_P[i] = (P_at[n], P_entry[1])
+            new_t0[i] = (t0_at[n], t0_entry[1])
+            new_tau[i] = tau_at[n]
 
-            # The period at the next epoch
-            P_new=taylor_series(period_all[-1],self.p_prime,self.p_dprime,tau,t_start)
-            self.P=P_new
-            period_all=np.append(period_all,P_new)
+        self.best_model['P'] = new_P
+        self.best_model['t0'] = new_t0
+        self.best_model['tau'] = new_tau
 
-            #period_all=np.append(period_all,taylor_series(self.P, self.p_prime, 0, t_start))
-            t_start+=tau
-            t0_all=np.append(t0_all,t_start+self.t0_first)
-            
-            
-            if t0_all[-1]>self.times_last[-1]:#+self.t0_first:
-                condition=False"""
-        #breakpoint()
-        #if len(t0_all)<max(self.initial_guess_epochs):
-        #   return -1e9
-
-        #period_all=np.append(period_all,taylor_series(self.P, self.p_prime, 0, t_start))
-        #period_all=(period_all[:-1]+period_all[1:])/2
-
-        
-
-        """for i in np.ndindex(all_lightcurves.shape):
-
-            if all_lightcurves[i] is not None:
-                #find_id=t0_all-all_lightcurves[i].times[-1]
-                #id=np.argmax(find_id[find_id<=0])
-                #__times_last=all_lightcurves[i].times[-1]
-                id=int((all_lightcurves[i].times[-1]-self.t0_first)//self.best_model['P'][i][0])
-
-                self.best_model['P'][i]=(period_all[id],self.best_model['P'][i][1])
-                self.best_model['t0'][i]=(t0_all[id],self.best_model['t0'][i][1])
-
-                if id==0:
-                    self.best_model['tau'][i] = period_all[id]
-                else:
-                    self.best_model['tau'][i] = t0_all[id] - t0_all[id-1]"""
-
-        
         self.params_shifted_ttv=True
 
     def find_period_ttv(self, all_lightcurves):
@@ -549,8 +499,9 @@ class OutputHandler:
             #el = ErrorLimits(output_folder)
             #el.get_errors()
             get_asymmetric_errors_updated(output_folder, self.weighted_uncertainties)
-        except:
+        except Exception as e:
             print("An exception occurred while trying to get asymmetric errors!")
+            print(f"{type(e).__name__}: {e}")
 
 
     def save_results(self, results, priors, lightcurves,

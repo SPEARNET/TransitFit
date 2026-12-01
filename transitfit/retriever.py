@@ -22,6 +22,7 @@ from .io import (
     read_input_file,
     read_priors_file,
     parse_priors_list,
+    prepare_priors_list,
     read_filter_info,
     parse_filter_list,
     print_results,
@@ -54,6 +55,27 @@ lightcurve_dependent_params = [
 _default_detrending_limits = (-0.1,0.1)
 
 from .output_handler import OutputHandler, Results, ResultsException
+
+
+class _UltraNestSampler:
+    """
+    Wraps an UltraNest result dictionary so that it looks like a dynesty
+    sampler to ``Results``: it has a ``results`` attribute with ``samples``,
+    ``logl`` and ``logwt``.
+    """
+    def __init__(self, un_result):
+        ws = un_result["weighted_samples"]
+        weights = np.asarray(ws["weights"], dtype=float)
+        with np.errstate(divide="ignore"):
+            logwt = np.log(weights / np.sum(weights))
+
+        class _R:
+            pass
+
+        self.results = _R()
+        self.results.samples = np.asarray(ws["points"])
+        self.results.logl = np.asarray(ws["logl"])
+        self.results.logwt = logwt
 
 
 class Retriever:
@@ -486,9 +508,12 @@ class Retriever:
                 # adaptive_nsteps=False,
                 # max_nsteps=400
             )
-            sampler = sampler_un.run(
+            un_result = sampler_un.run(
                 min_num_live_points=max(400, nlive),
             )
+            # Put the UltraNest output into the same form as dynesty's so the
+            # rest of TransitFit can use it
+            results = Results(_UltraNestSampler(un_result))
         else:
 
             if self.dynesty_procs>1:
@@ -543,6 +568,11 @@ class Retriever:
                     results, priors, "Exception_posteriors.png", plot_folder
                 )
                 raise
+            finally:
+                if self.dynesty_procs>1:
+                    # Stop the worker processes for this batch
+                    dynesty_pool.close()
+                    dynesty_pool.join()
             #self.all_t0= likelihood_calc.all_t0
             # Pull out the results and calculate a few additional bits of info
             results = Results(sampler)
@@ -1207,7 +1237,7 @@ class Retriever:
             marker_color=marker_color,
             line_color=line_color,
             bin_data=bin_data,
-            cadence=2,
+            cadence=cadence,
             binned_color=binned_color,
             
         )
@@ -1339,7 +1369,7 @@ class Retriever:
         else:
             # Reading in from a list
             priors = parse_priors_list(
-                self._prior_input,
+                prepare_priors_list(self._prior_input, self.limb_darkening_model, ld_fit_method),
                 n_telescopes,
                 n_filters,
                 n_epochs,
@@ -1354,6 +1384,7 @@ class Retriever:
                 suppress_warnings,
                 self.error_scaling,
                 self.fit_ttv_taylor,
+                ld_fit_method,
             )
 
         # Set up limb darkening

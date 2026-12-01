@@ -58,12 +58,18 @@ def process_ldc_priors(priors_list,limb_dark,ld_fit_method='custom'):
             if filter_index not in u_values:
                 u_values[filter_index] = {}
             if dist.lower() == 'uniform':
+                # Convert the uniform range to a (centre, half-width) pair
                 u_values[filter_index][param] = ((input_a+ input_b)/2, (input_b - input_a)/2)
-            u_values[filter_index][param] = (input_a, input_b)
+            else:
+                u_values[filter_index][param] = (input_a, input_b)
     if len(_params_found) == 0:
         return priors_list
     
     check_valid_ldc_params(limb_dark, _params_found)
+
+    # Use the canonical order u0, u1, ... so that q indices do not depend on
+    # the order the rows appear in the priors file
+    _params_found = [param for param in u_params if param in _params_found]
     
     # Convert u values to q values
     q_values = {}
@@ -90,6 +96,64 @@ def process_ldc_priors(priors_list,limb_dark,ld_fit_method='custom'):
             new_priors_list.append(entry)
 
     return np.array(new_priors_list, dtype=object)
+
+def _epochs_with_data(lightcurves):
+    '''
+    Returns the sorted epoch indices which have at least one light curve.
+    '''
+    epochs = set()
+    for li in np.ndindex(lightcurves.shape):
+        if lightcurves[li] is not None:
+            epochs.add(li[2])
+    return sorted(epochs)
+
+def _first_value(priors_dict, key, default=0):
+    '''
+    Returns Input_A for key from priors_dict, or default if the key was not
+    given or is NaN. Used for parameters, such as the period derivatives,
+    which may be fixed in the priors file.
+    '''
+    if key not in priors_dict:
+        return default
+    value = priors_dict[key][0]
+    try:
+        if pd.isna(value):
+            return default
+    except (TypeError, ValueError):
+        pass
+    return value
+
+def prepare_priors_list(priors_list, limb_dark='quadratic', ld_fit_method='independent'):
+    '''
+    Handles the limb darkening rows of a priors list before it is parsed.
+
+    LDC rows (u or q) are only used for the 'off' and 'custom' ld_fit_methods,
+    so they are dropped otherwise. For 'off' and 'custom', u values are
+    converted to q.
+
+    Parameters
+    ----------
+    priors_list : pd.DataFrame or array_like, shape (X, 5)
+        Rows of [key, mode, input A, input B, filter index]
+
+    Returns
+    -------
+    priors_list : np.array, shape (X, 5)
+    '''
+    if not isinstance(priors_list, pd.DataFrame):
+        priors_list = pd.DataFrame([list(r) for r in priors_list],
+                                   columns=['Parameter', 'Distribution', 'Input_A', 'Input_B', 'Filter'])
+    parameter_col = priors_list.columns[0]
+
+    # Parameters u0 and u1 are used only when fitting limb darkening coefficients from user defined custom priors.
+    if ld_fit_method not in ['off','custom']:
+        priors_list = priors_list.drop(priors_list[priors_list[parameter_col].isin(['u0', 'u1','u2','u3','u4','q0', 'q1','q2','q3','q4'])].index)
+    priors_list = priors_list.values
+
+    if ld_fit_method in ['off','custom']:
+        priors_list=process_ldc_priors(priors_list,limb_dark, ld_fit_method=ld_fit_method)
+
+    return priors_list
 
 def read_priors_file(path, n_telescopes, n_filters, n_epochs,
                      limb_dark='quadratic', filter_indices=None, folded=False,
@@ -163,15 +227,7 @@ def read_priors_file(path, n_telescopes, n_filters, n_epochs,
     Detrending currently cannot be initialised in the prior file. It will be
     available as a kwarg in the pipeline function
     '''
-    priors_list = pd.read_csv(path)
-    # Parameters u0 and u1 are used only when fitting limb darkening coefficients from user defined custom priors. 
-    if ld_fit_method not in ['off','custom']:
-
-        priors_list = priors_list.drop(priors_list[priors_list['Parameter'].isin(['u0', 'u1','u2','u3','u4','q0', 'q1','q2','q3','q4'])].index)
-    priors_list = priors_list.values
-
-    if ld_fit_method in ['off','custom']:
-        priors_list=process_ldc_priors(priors_list,limb_dark, ld_fit_method=ld_fit_method)
+    priors_list = prepare_priors_list(pd.read_csv(path), limb_dark, ld_fit_method)
 
     return parse_priors_list(priors_list, n_telescopes, n_filters, n_epochs, limb_dark, filter_indices, folded, folded_P, folded_t0, host_radius, allow_ttv, lightcurves, suppress_warnings, error_scaling, fit_ttv_taylor,ld_fit_method)
 
@@ -233,6 +289,12 @@ def parse_priors_list(priors_list, n_telescopes, n_filters,
 
     if allow_ttv and lightcurves is None:
         raise ValueError('lightcurves must be provided if allow_ttv is True')
+
+    # Work on a copy of the rows. The rows are edited below (key
+    # validation, AU to host radii), and the same priors list is parsed many
+    # times by the Retriever, so editing the caller's rows in place would
+    # repeat those conversions on every call.
+    priors_list = [list(row) for row in priors_list]
 
     # Make a dictionary of the defaults
     priors_dict = {}
@@ -317,7 +379,9 @@ def parse_priors_list(priors_list, n_telescopes, n_filters,
                           priors_dict['q1'][0],
                           priors_dict['q2'][0],
                           priors_dict['q3'][0],
-                          allow_ttv, lightcurves, error_scaling,fit_ttv_taylor)
+                          allow_ttv, lightcurves, error_scaling,fit_ttv_taylor,
+                          _first_value(priors_dict, 'p_prime'),
+                          _first_value(priors_dict, 'p_dprime'))
     ##########################
     # Initialise the fitting #
     ##########################
@@ -347,10 +411,8 @@ def parse_priors_list(priors_list, n_telescopes, n_filters,
                     filt = None
                 else: raise
 
-            if key == 'a' and host_radius is not None:
-                # Convert the inputs to host radius units
-                row[2] = AU_to_host_radii(row[2], host_radius)
-                row[3] = AU_to_host_radii(row[3], host_radius)
+            # Note: 'a' has already been converted to host radii in the loop
+            # above, so inputA and inputB are in host radii here.
 
             if key in ['P', 't0'] and folded:
                 # Skip P and t0 for folded mode - we aren't fitting them
@@ -371,23 +433,33 @@ def parse_priors_list(priors_list, n_telescopes, n_filters,
                 else:    
                     pass
 
+            elif ld_fit_method == 'custom' and key in ['q0','q1','q2','q3']:
+                # Fitting of custom LDCs is set up by
+                # PriorInfo.fit_custom_limb_darkening. Adding them here as
+                # well would duplicate the dimensions.
+                pass
+
             elif mode.lower() in ['uniform', 'unif', 'u']:
                 # Uniform fitting
                 if key in ['t0'] and allow_ttv:
-                    for li in np.ndindex(lightcurves.shape):
-                        # Loop through each lightcurve and initialise t0
-                        if lightcurves[li] is not None:
-                            priors.add_uniform_fit_param(key, inputA, inputB, li[0], li[1], li[2])
+                    # t0 is only epoch dependent, so add one fitting
+                    # parameter per epoch that has data. Adding one per
+                    # light curve would give duplicate dimensions which only
+                    # sample the prior.
+                    for ei in _epochs_with_data(lightcurves):
+                        priors.add_uniform_fit_param(key, inputA, inputB, 0, 0, ei)
                 else:
                     priors.add_uniform_fit_param(key, inputA, inputB, filter_idx=filt)
 
             elif mode.lower() in ['gaussian', 'gauss', 'normal', 'norm', 'g']:
                 # Gaussian fitting
                 if key in ['t0'] and allow_ttv:
-                    for li in np.ndindex(lightcurves.shape):
-                        # Loop through each lightcurve and initialise t0
-                        if lightcurves[li] is not None:
-                            priors.add_gaussian_fit_param(key, inputA, inputB, li[0], li[1], li[2])
+                    # t0 is only epoch dependent, so add one fitting
+                    # parameter per epoch that has data. Adding one per
+                    # light curve would give duplicate dimensions which only
+                    # sample the prior.
+                    for ei in _epochs_with_data(lightcurves):
+                        priors.add_gaussian_fit_param(key, inputA, inputB, 0, 0, ei)
                 else:
                     priors.add_gaussian_fit_param(key, inputA, inputB, filter_idx=filt)
 
@@ -459,21 +531,32 @@ def _read_data_csv(path, usecols=None):
 
     return times[non_nan], flux[non_nan], errors[non_nan]
 
-def _read_data_txt(path, skiprows=0, usecols=None, delimiter=' '):
+def _read_data_txt(path, skiprows=0, usecols=None, delimiter=None):
     '''
-    Reads a txt data file with columns
+    Reads a txt data file with columns time, flux, error.
+
+    After skipping skiprows lines, a single non-numeric header line is
+    detected and skipped automatically, so files with and without a header
+    are both read without losing any data. Columns may be separated by any
+    whitespace unless a delimiter is given. Rows containing NaNs are removed.
     '''
-    try:
-        data = pd.read_csv(path, usecols=usecols, dtype=float, delimiter=delimiter)
-        times, flux, errors = data.values.T
-        non_nan = np.invert(np.any(pd.isna(data.values.T), axis=0))
-        return times[non_nan], flux[non_nan], errors[non_nan]
+    with open(path) as f:
+        lines = f.readlines()[skiprows:]
 
-    except Exception as e:
-         times, flux, errors = np.loadtxt(path, skiprows=skiprows, usecols=usecols).T
-         return times, flux, errors
+    # Skip blank lines at the top, then check whether the first line is a
+    # header
+    while lines and not lines[0].strip():
+        lines = lines[1:]
+    if lines:
+        try:
+            [float(v) for v in lines[0].replace(',', ' ').split()]
+        except ValueError:
+            lines = lines[1:]
 
-         raise e
+    data = np.loadtxt(lines, usecols=usecols, delimiter=delimiter, ndmin=2)
+    times, flux, errors = data.T[:3]
+    non_nan = np.invert(np.any(np.isnan(data[:, :3]), axis=1))
+    return times[non_nan], flux[non_nan], errors[non_nan]
 
 def read_data_file(path, skiprows=0, folder=None, usecols=None, delimiter=None):
     '''
@@ -625,9 +708,14 @@ def parse_filter_list(filter_list, delimiter=None, unit='nanometers'):
     # Make a blank array to populate with the filter limits
     filter_info = np.zeros((n_filters, 2), object)
 
-    # Now populate!
-    for i in range(n_filters):
-        fidx, input_A, input_B = filter_list[i]
+    if not len(filter_list) == n_filters:
+        raise ValueError(f'Filter indices run 0 to {n_filters - 1} but {len(filter_list)} filters were given. Each filter index must appear exactly once.')
+
+    # Now populate! Rows are placed by their filter index, so they do not
+    # need to be sorted in the input.
+    for row in filter_list:
+        fidx, input_A, input_B = row
+        i = int(fidx)
 
         # Check if path, name, or limits are provided:
         try:
@@ -642,20 +730,22 @@ def parse_filter_list(filter_list, delimiter=None, unit='nanometers'):
             filter_info[i] = input_A, input_B
         else:
             # Get either the path from input or replace path for provided filters
-            path, unit = get_filter_path(filter_list[i, 1], unit)
+            # Use a separate variable for this file's unit, so the unit of a
+            # built-in filter does not carry over to the files after it.
+            path, file_unit = get_filter_path(row[1], unit)
             # Load in the filter profile
             filter_profile = pd.read_csv(path, sep=delimiter, dtype=float).values.T
 
             # Since filter wavelengths need to be in nm, we should convert them
             # from angstroms if necessary:
-            if unit.lower() in ['nm', 'nanometers']:
+            if file_unit.lower() in ['nm', 'nanometers']:
                 factor = 1
-            elif unit.lower() in ['angstroms', 'angstrom', 'a']:
+            elif file_unit.lower() in ['angstroms', 'angstrom', 'a']:
                 factor = 0.1
-            elif unit.lower() in ['m','meters','metres']:
-                factor = 1e-9
+            elif file_unit.lower() in ['m','meters','metres']:
+                factor = 1e9
             else:
-                raise ValueError(f'Unrecognised unit {unit} given for filter profiles. TransitFit can only recognise "m", "nm", or "angstroms".')
+                raise ValueError(f'Unrecognised unit {file_unit} given for filter profiles. TransitFit can only recognise "m", "nm", or "angstroms".')
             filter_info[i,0] = filter_profile[0] * factor
             filter_info[i,1] = filter_profile[1]
 
@@ -823,7 +913,7 @@ def print_results(results, priorinfo, n_dof):
         for i, ui in enumerate(priorinfo.limb_dark_coeffs):
             x = np.where(np.array(priorinfo.fitting_params) == ui)[0]
             best_single_ld[i] = best[x]
-            single_uncertainty = results.uncertainties[x]
+            single_uncertainty[i] = results.uncertainties[x]
 
         # Now do the estimation
         best_ld_params = priorinfo.ld_handler.ldtk_estimate(best_single_ld)
@@ -840,7 +930,8 @@ def print_results(results, priorinfo, n_dof):
 
                 print('{}\t {} ± {}'.format(param, value, unc))
 
-    best_chi2 = - results.logl.max()
+    # ln L = -chi2/2 (see LikelihoodCalculator.find_likelihood)
+    best_chi2 = - 2 * results.logl.max()
 
     print('chi2:\t\t {}'.format(round(best_chi2, 5)))
     print('red chi2:\t {}'.format(round(best_chi2/n_dof, 5)))

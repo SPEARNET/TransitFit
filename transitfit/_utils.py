@@ -8,6 +8,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 import numpy as np
+import warnings
 from .lightcurve import LightCurve
 from collections.abc import Iterable
 import os
@@ -126,10 +127,6 @@ def weighted_avg_and_std(values, weights, axis=-1, single_val=False):
     if not isinstance(weights, Iterable):
         weights = [weights]
     
-    # Check for NaN values in weights and replace with None
-    if isinstance(weights, (list, np.ndarray)):
-        weights = [None if np.isnan(w) else w for w in weights]
-
     values = np.array(values)
     weights = np.array(weights)
 
@@ -145,13 +142,25 @@ def weighted_avg_and_std(values, weights, axis=-1, single_val=False):
             flat_vals = values
             flat_weights = weights
         try:
-            if np.sum(flat_weights)==0:
-                flat_weights = np.ones_like(flat_vals)
-            average = np.average(flat_vals, weights=1/(flat_weights**2))
-            uncertainty = 1 / np.sqrt(np.sum(1/(flat_weights**2)))
-        except TypeError:
-            average = np.average(flat_vals)
-            uncertainty = 0
+            flat_vals = np.asarray(flat_vals, dtype=float)
+            flat_weights = np.asarray(flat_weights, dtype=float)
+        except (TypeError, ValueError):
+            # Uncertainties not available (e.g. fixed values)
+            return np.average(np.asarray(flat_vals, dtype=float)), 0
+
+        # Only use entries with a finite, positive uncertainty. NaN or zero
+        # uncertainties would otherwise give NaN or infinite weights.
+        good = np.isfinite(flat_weights) & (flat_weights > 0) & np.isfinite(flat_vals)
+        if not np.any(good):
+            if np.any(np.isfinite(flat_vals)):
+                return np.average(flat_vals[np.isfinite(flat_vals)]), 0
+            return np.nan, 0
+        if not np.all(good):
+            warnings.warn('weighted_avg_and_std: ignoring {} value(s) with NaN or non-positive uncertainty'.format(np.sum(~good)))
+
+        inv_var = 1/(flat_weights[good]**2)
+        average = np.average(flat_vals[good], weights=inv_var)
+        uncertainty = 1 / np.sqrt(np.sum(inv_var))
 
         return average, uncertainty
 
