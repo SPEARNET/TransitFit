@@ -1355,7 +1355,7 @@ class OutputHandler:
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
         fig.savefig(os.path.join(folder, fname), bbox_inches='tight', dpi=100)
-        plt.close()
+        plt.close(fig)
 
         results_with_asymmetric_errors = pd.DataFrame({'Parameter':prior.fitting_params[:, 0],'Best':best,'Lower_error':lower_error,'Upper_error':upper_error})
         results_with_asymmetric_errors.to_csv(os.path.join(folder, fname.replace('.png','_results_with_asymmetric_errors.csv')),index=False)
