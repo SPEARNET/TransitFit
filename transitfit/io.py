@@ -8,6 +8,7 @@ from .priorinfo import PriorInfo, _prior_info_defaults, setup_priors
 import dynesty
 import csv
 import os
+import warnings
 from ._utils import validate_variable_key, AU_to_host_radii
 from .lightcurve import LightCurve
 import batman
@@ -155,6 +156,100 @@ def prepare_priors_list(priors_list, limb_dark='quadratic', ld_fit_method='indep
 
     return priors_list
 
+_A_UNIT_ALIASES = {
+    'auto': 'auto',
+    'au': 'AU',
+    'host_radii': 'host_radii',
+    'host radii': 'host_radii',
+    'host_radius': 'host_radii',
+    'r*': 'host_radii',
+    'rstar': 'host_radii',
+    'r_star': 'host_radii',
+}
+
+
+def validate_a_unit(a_unit, host_radius=None):
+    '''
+    Checks the unit given for the semi-major axis prior and returns it in
+    canonical form ('auto', 'AU' or 'host_radii').
+
+    Raises ValueError for an unknown unit, or if the unit is 'AU' and no host
+    radius is available for the conversion.
+    '''
+    key = str(a_unit).strip().lower()
+    if key not in _A_UNIT_ALIASES:
+        raise ValueError(f"a_unit must be 'auto', 'AU' or 'host_radii', not {a_unit!r}")
+    a_unit = _A_UNIT_ALIASES[key]
+    if a_unit == 'AU' and host_radius is None:
+        raise ValueError("a_unit='AU' needs host_r so that the 'a' prior can "
+                         "be converted from AU to host radii")
+    return a_unit
+
+
+def _a_prior_centre(row):
+    '''The central value of an 'a' prior row [key, mode, A, B, ...]'''
+    mode = str(row[1]).strip().lower()
+    if mode == 'uniform':
+        return 0.5 * (float(row[2]) + float(row[3]))
+    return float(row[2])
+
+
+def resolve_a_unit(priors_list, host_radius, a_unit='auto'):
+    '''
+    Works out the unit of the semi-major axis ('a') prior.
+
+    With ``a_unit='auto'`` (the default) the unit is inferred: without a host
+    radius the prior must be in host radii. With a host radius, a prior whose
+    central value (mean, fixed value or the middle of a uniform range) is
+    below 1 is taken to be in AU, since a/R* < 1 would put the planet inside
+    the star; otherwise it is taken to be in host radii. A warning says which
+    was chosen, so that it can be made explicit with ``a_unit``.
+
+    In v4.3.0 and earlier, passing a host radius always meant the prior was treated
+    as AU, so an a/R* prior of e.g. 11.4 became a/R* ~ 2500 without warning.
+
+    Returns
+    -------
+    a_unit : str
+        'AU' or 'host_radii'
+    '''
+    a_unit = validate_a_unit(a_unit, host_radius)
+    if a_unit != 'auto':
+        return a_unit
+    if host_radius is None:
+        return 'host_radii'
+
+    def is_a(key):
+        try:
+            return validate_variable_key(str(key)) == 'a'
+        except KeyError:
+            # Not for us to complain about unknown keys here
+            return False
+
+    a_rows = [row for row in priors_list if is_a(row[0])]
+    if not a_rows:
+        return 'host_radii'
+
+    centre = _a_prior_centre(a_rows[0])
+    if centre < 1:
+        a_unit = 'AU'
+        converted = AU_to_host_radii(centre, host_radius)
+        detail = (f"is below 1, so it is taken to be in AU and converted to "
+                  f"host radii using host_r={host_radius} R_sun "
+                  f"(a/R* ~ {converted:.4g})")
+    else:
+        a_unit = 'host_radii'
+        detail = (f"is at least 1, so it is taken to be a/R* (host radii) and "
+                  f"is not converted; host_r={host_radius} R_sun is only used "
+                  f"to report a in AU in the results")
+    warnings.warn(
+        f"host_r was given and the 'a' prior centre ({centre:.4g}) {detail}. "
+        "Pass a_unit='AU' or a_unit='host_radii' to run_retrieval to make "
+        "this explicit and silence this warning.",
+        UserWarning, stacklevel=2)
+    return a_unit
+
+
 def read_priors_file(path, n_telescopes, n_filters, n_epochs,
                      limb_dark='quadratic', filter_indices=None, folded=False,
                      folded_P=None, folded_t0=None, host_radius=None,
@@ -162,6 +257,7 @@ def read_priors_file(path, n_telescopes, n_filters, n_epochs,
                      error_scaling=False,
                      ld_fit_method='independent',
                      fit_ttv_taylor=False,
+                     a_unit='auto',
                      ):
     '''
     If given a csv file containing priors, will produce a PriorInfo object
@@ -217,10 +313,12 @@ def read_priors_file(path, n_telescopes, n_filters, n_epochs,
         Required if folded is True. This is the t0 that the light curves are
         folded to
     host_radius : float, optional
-        The host radius in Solar radii.
-        If this is provided, then will assume that the orbital separation is
-        given in AU rather than host radii and will convert the values
-        accordingly.
+        The host radius in Solar radii. Needed if the orbital separation prior
+        is given in AU; see ``a_unit``.
+    a_unit : {'auto', 'AU', 'host_radii'}, optional
+        The unit of the 'a' prior. 'AU' converts it to host radii using
+        host_radius, 'host_radii' leaves it alone. 'auto' (default) infers it,
+        see :func:`resolve_a_unit`.
 
     Notes
     -----
@@ -229,13 +327,14 @@ def read_priors_file(path, n_telescopes, n_filters, n_epochs,
     '''
     priors_list = prepare_priors_list(pd.read_csv(path), limb_dark, ld_fit_method)
 
-    return parse_priors_list(priors_list, n_telescopes, n_filters, n_epochs, limb_dark, filter_indices, folded, folded_P, folded_t0, host_radius, allow_ttv, lightcurves, suppress_warnings, error_scaling, fit_ttv_taylor,ld_fit_method)
+    return parse_priors_list(priors_list, n_telescopes, n_filters, n_epochs, limb_dark, filter_indices, folded, folded_P, folded_t0, host_radius, allow_ttv, lightcurves, suppress_warnings, error_scaling, fit_ttv_taylor,ld_fit_method, a_unit=a_unit)
 
 def parse_priors_list(priors_list, n_telescopes, n_filters,
                       n_epochs, ld_model, filter_indices=None, folded=False,
                       folded_P=None, folded_t0=None, host_radius=None,
                       allow_ttv=False, lightcurves=None, suppress_warnings=False,
-                      error_scaling=False,fit_ttv_taylor=False,ld_fit_method='independent'):
+                      error_scaling=False,fit_ttv_taylor=False,ld_fit_method='independent',
+                      a_unit='auto'):
     '''
     Parses a list of priors to produce a PriorInfo with all fitting parameters
     initialised.
@@ -272,9 +371,13 @@ def parse_priors_list(priors_list, n_telescopes, n_filters,
         Required if folded is True. This is the t0 that the light curves are
         folded to
     host_radius : float, optional
-        The host radius in Solar radii. If this is provided, then will assume
-        that the orbital separation is given in AU rather than host radii and
-        will convert the values accordingly
+        The host radius in Solar radii. Needed if the orbital separation prior
+        is given in AU; see ``a_unit``.
+    a_unit : {'auto', 'AU', 'host_radii'}, optional
+        The unit of the 'a' prior. 'AU' converts it to host radii using
+        host_radius, 'host_radii' leaves it alone. 'auto' (default) infers it,
+        see :func:`resolve_a_unit`. The unit used is stored on the returned
+        PriorInfo as ``a_unit``.
 
     Returns
     -------
@@ -295,6 +398,8 @@ def parse_priors_list(priors_list, n_telescopes, n_filters,
     # times by the Retriever, so editing the caller's rows in place would
     # repeat those conversions on every call.
     priors_list = [list(row) for row in priors_list]
+
+    a_unit = resolve_a_unit(priors_list, host_radius, a_unit)
 
     # Make a dictionary of the defaults
     priors_dict = {}
@@ -337,10 +442,12 @@ def parse_priors_list(priors_list, n_telescopes, n_filters,
                 priors_dict[row[0]]=np.append(row[2:-1],q_count[row[0]])
 
         else:
-            if row[0] == 'a' and host_radius is not None:
-                # Convert the inputs to host radius units
+            if row[0] == 'a' and a_unit == 'AU':
+                # Convert the inputs to host radius units. Both the uniform
+                # limits and the gaussian mean and width scale linearly.
                 row[2] = AU_to_host_radii(row[2], host_radius)
-                row[3] = AU_to_host_radii(row[3], host_radius)
+                if row[3] is not None:
+                    row[3] = AU_to_host_radii(row[3], host_radius)
 
             priors_dict[row[0]] = row[2:]
     #print(priors_dict)
@@ -479,6 +586,9 @@ def parse_priors_list(priors_list, n_telescopes, n_filters,
                 #priors.priors[key].default_value = _arr
                 priors.priors[key].array = _arr
                 priors.priors[key]._set_type_fixed_ldc()
+    # Record the unit the 'a' prior was given in, so callers can reuse it
+    priors.a_unit = a_unit
+
     return priors
 
 #############################################################
@@ -734,7 +844,12 @@ def parse_filter_list(filter_list, delimiter=None, unit='nanometers'):
             # built-in filter does not carry over to the files after it.
             path, file_unit = get_filter_path(row[1], unit)
             # Load in the filter profile
-            filter_profile = pd.read_csv(path, sep=delimiter, dtype=float).values.T
+            # sep=None asks pandas to sniff the delimiter, which only the
+            # python engine can do. pandas < 3 switched engine silently (with
+            # a ParserWarning); pandas >= 3 raises instead.
+            engine = 'python' if delimiter is None else None
+            filter_profile = pd.read_csv(path, sep=delimiter, dtype=float,
+                                         engine=engine).values.T
 
             # Since filter wavelengths need to be in nm, we should convert them
             # from angstroms if necessary:

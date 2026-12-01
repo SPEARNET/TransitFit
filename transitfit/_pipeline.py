@@ -38,7 +38,8 @@ def run_retrieval(data_files, priors, filter_info=None,
                   ldtk_uncertainty_multiplier=1.,
                   use_ultranest=False,
                   fit_ttv_taylor=False, 
-                  use_differential_evolution=False, weighted_uncertainties=True):
+                  use_differential_evolution=False, weighted_uncertainties=True,
+                  a_unit='auto'):
     '''
     Runs a full retrieval of posteriors using nested sampling on a transit
     light curve or a set of transit light curves. For more guidance on the use
@@ -180,7 +181,19 @@ def run_retrieval(data_files, priors, filter_info=None,
 
     host_r : tuple or None, optional
         The host radius in Solar radii, given as a (value, uncertainty) pair.
-        Required for conversion of host-planet separation from AU to host radii
+        Needed if the 'a' prior is in AU (see ``a_unit``). If given, the
+        results also report a in AU.
+
+    a_unit : {'auto', 'AU', 'host_radii'}, optional
+        The unit of the semi-major axis ('a') prior. ``'AU'`` converts it to
+        host radii using ``host_r`` (which must then be given);
+        ``'host_radii'`` uses it as a/R* even if ``host_r`` is given. The
+        default, ``'auto'``, uses host radii when ``host_r`` is None. When
+        ``host_r`` is given it takes a prior centred below 1 to be in AU (a/R*
+        < 1 is unphysical) and anything else to be in host radii, and warns
+        which it chose. Note that v4.3.0 and earlier always treated the prior
+        as AU when ``host_r`` was given, so an a/R* prior plus host_r gave a
+        wildly wrong a/R*.
 
     nlive : int, optional
         The number of live points to use in the nested sampling retrieval.
@@ -295,7 +308,13 @@ def run_retrieval(data_files, priors, filter_info=None,
 
     detrending_limits : list, optional
         The bounds on detrending coefficients, given as (lower, upper) pair for
-        each detrending method. IF not provided, will default to ±10
+        each detrending method. If not provided, every coefficient is given a
+        uniform prior on ``(-0.1, 0.1)``. The detrending model is subtracted
+        from the flux before normalisation, with time in days, so this default
+        assumes flux of order unity: use ``median_normalisation=True`` or set
+        ``detrending_limits`` for un-normalised light curves, and set it for
+        custom detrending functions whose coefficients can exceed 0.1. A
+        warning is raised when the default looks unsuitable.
 
     bin_data : bool, optional
         If True, any folded light curves will be plotted with data binned to an
@@ -467,7 +486,8 @@ def run_retrieval(data_files, priors, filter_info=None,
                           normalise_limits,detrend,median_normalisation,
                           error_scaling, error_scaling_limits, 
                           ldtk_uncertainty_multiplier, use_ultranest, ld_fit_method,
-                           fit_ttv_taylor, use_differential_evolution, weighted_uncertainties)
+                           fit_ttv_taylor, use_differential_evolution, weighted_uncertainties,
+                           a_unit=a_unit)
 
     # This part has been handled by the Retriever
     if ld_fit_method in ['exoctk','exotik']:

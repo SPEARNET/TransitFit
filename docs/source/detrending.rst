@@ -71,7 +71,16 @@ The available types of detrending are:
 Setting limits on detrending coefficients
 -----------------------------------------
 
-By default, all detrending coefficients are fitted using a uniform prior of :math:`\pm10`. Obviously this is not always ideal, so you can specify the range over which these priors should be fitted using the ``detrending_limits`` argument in :meth:`~transitfit._pipeline.run_retrieval`. **Note**: all the detrending coefficients in a given model will be bound to the same range.
+By default, all detrending coefficients are fitted using a uniform prior of :math:`\pm0.1` (this was :math:`\pm10` before v3.0.3).
+
+The default is chosen for light curves whose flux is of order unity. The detrending model is subtracted from the input flux *before* the normalisation constant is applied, and the polynomial is evaluated with time in days measured from the conjunction nearest the light curve, so for a normalised light curve a first order coefficient of 0.1 already allows a trend of 10% per day. This means that:
+
+* if your light curves are not normalised (for example, flux in counts), either normalise them first, e.g. with ``median_normalisation=True``, or set ``detrending_limits`` to suit the flux scale;
+* if you use a custom detrending function, check that :math:`\pm0.1` is a sensible range for each of its coefficients, and set ``detrending_limits`` if it is not.
+
+``TransitFit`` raises a warning if no ``detrending_limits`` are given and either of these cases applies.
+
+Obviously the default is not always ideal, so you can specify the range over which these priors should be fitted using the ``detrending_limits`` argument in :meth:`~transitfit._pipeline.run_retrieval`. **Note**: all the detrending coefficients in a given model will be bound to the same range.
 
 To use custom ranges in your detrending models, you use a list where each entry is ``[lower, upper]`` for the detrending methods.
 
@@ -101,6 +110,9 @@ and then our full input code, using the coupled LDC fitting, becomes::
     host_r = (1.03, 0.05) # Host radius in solar radii - this MUST be supplied if the prior for orbital separation is in AU.
     host_logg = (4.5, 0.1) # log10(suface gravity) in cm/s2
 
+    # The 'a' prior in priors.csv is a/R* (host radii), so say so. Use a_unit='AU' if it is in AU.
+    a_unit = 'host_radii'
+
     # Set up the detrending models
     detrending_models = [['nth order', 2],  # This is detrending index 0
                          ['custom', f, [3], [], []],  # This is detrending index 1
@@ -116,7 +128,8 @@ and then our full input code, using the coupled LDC fitting, becomes::
                             detrending_list=detrending_models,  # Set up detrending models
                             detrending_limits=detrending_limits  # Set the detrending limits
                             ld_fit_method='coupled'  # Turn on coupled LDC fitting
-                            host_T=host_T, host_logg=host_logg, host_z=host_z, host_r=host_r  # host params)
+                            host_T=host_T, host_logg=host_logg, host_z=host_z, host_r=host_r,  # host params
+                            a_unit=a_unit)  # unit of the 'a' prior
 
 In case of a single detrending model, please ensure that the format is maintained as::
     detrending_models = [['custom', f, [3], [], []]] 

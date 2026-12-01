@@ -54,7 +54,7 @@ This file determines which physical parameters are to be fitted by ``TransitFit`
 
     * ``P``: Period of the orbit, in BJD
     * ``t0``: time of inferior conjunction in BJD
-    * ``a`` : semi-major axis. This can be given in units of either host-radii or AU. If given in AU, then ``host_r`` must be specified in :meth:`~transitfit._pipeline.run_retrieval` to allow for a conversion to host-radii.
+    * ``a`` : semi-major axis. This can be given in units of either host-radii (a/R*) or AU. If given in AU, then ``host_r`` must be specified in :meth:`~transitfit._pipeline.run_retrieval` to allow for a conversion to host-radii. Set ``a_unit='AU'`` or ``a_unit='host_radii'`` in :meth:`~transitfit._pipeline.run_retrieval` to say which you used. If you leave ``a_unit`` at its default of ``'auto'`` and give ``host_r``, ``TransitFit`` treats a prior centred below 1 as AU and anything else as host radii, and warns which it chose. (In v4.3.0 and earlier, giving ``host_r`` always meant the prior was read as AU, so an a/R* prior of, say, 11.4 became a/R* of about 2500.)
     * ``inc``: inclination of the orbit in degrees (Defaults to 90 degrees if not provided). TransitFit automatically sets an upper limit of 90 degrees.
     * ``ecc``: eccentricity of the orbit (defaults to 0 if not provided)
     * ``w``: longitude of periastron (in degrees) (Defaults to 90 degrees if not provided)

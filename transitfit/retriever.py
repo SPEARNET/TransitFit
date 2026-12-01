@@ -13,6 +13,7 @@ from collections.abc import Iterable
 import time
 
 import io
+import warnings
 
 
 from .plotting import plot_individual_lightcurves, quick_plot
@@ -22,6 +23,7 @@ from .io import (
     read_input_file,
     read_priors_file,
     parse_priors_list,
+    validate_a_unit,
     prepare_priors_list,
     read_filter_info,
     parse_filter_list,
@@ -51,8 +53,68 @@ lightcurve_dependent_params = [
     "d8",
 ]
 
-#_default_detrending_limits = (-10,10)
+# Default uniform prior on every detrending coefficient. This was narrowed
+# from (-10, 10) to (-0.1, 0.1) in v3.0.3 (Feb 2023). The detrending model is
+# subtracted from the input flux *before* normalisation, with times measured in
+# days from the nearest conjunction, so for light curves whose flux is of order
+# unity a first order coefficient of 0.1 already allows a slope of 10% per day.
+# The default is therefore only suitable for light curves with flux of order
+# unity, and for custom detrending functions whose coefficients are of order
+# 0.1 or less. See _check_default_detrending_limits.
 _default_detrending_limits = (-0.1,0.1)
+
+# Range of median flux for which the default detrending limits are sensible
+_default_detrending_flux_range = (0.5, 2.0)
+
+
+def _check_default_detrending_limits(lightcurves, detrending_index_array,
+                                     detrending_list):
+    '''
+    Warns when the default detrending limits are likely to be unsuitable.
+
+    Called only when the user has not given ``detrending_limits``. Returns the
+    list of warning messages issued (empty if none), mainly for testing.
+    '''
+    messages = []
+    low, high = _default_detrending_limits
+    lo_f, hi_f = _default_detrending_flux_range
+
+    used_methods = set()
+    far_from_unity = []
+    for i, lc in np.ndenumerate(lightcurves):
+        if lc is None:
+            continue
+        method_idx = detrending_index_array[i]
+        method = detrending_list[method_idx][0]
+        if method == 'off':
+            continue
+        used_methods.add((method_idx, method))
+        median_flux = np.median(lc.flux)
+        if not lo_f <= abs(median_flux) <= hi_f:
+            far_from_unity.append((i, median_flux))
+
+    if far_from_unity:
+        examples = ', '.join(f'{idx}: {f:.3g}' for idx, f in far_from_unity[:3])
+        messages.append(
+            f'{len(far_from_unity)} detrended light curve(s) have median flux '
+            f'outside {lo_f}-{hi_f} (e.g. {examples}), but the default '
+            f'detrending coefficient limits ({low}, {high}) assume flux of '
+            'order unity, because detrending is applied before normalisation. '
+            'Normalise the light curves first (e.g. median_normalisation=True) '
+            'or set detrending_limits explicitly.')
+
+    custom = sorted(idx for idx, m in used_methods if m == 'custom')
+    if custom:
+        messages.append(
+            f'Detrending method(s) {custom} use a custom function but no '
+            f'detrending_limits were given, so every coefficient of the custom '
+            f'function is bounded to the default ({low}, {high}). Set '
+            'detrending_limits if your coefficients can be larger.')
+
+    for message in messages:
+        warnings.warn(message, UserWarning, stacklevel=3)
+    return messages
+
 
 from .output_handler import OutputHandler, Results, ResultsException
 
@@ -115,7 +177,8 @@ class Retriever:
         None
     host_r : tuple or None, optional
         The host radius in Solar radii, given as a (value, uncertainty) pair.
-        Required for conversion of host-planet separation from AU to host radii
+        Needed if the 'a' prior is in AU (see ``a_unit``). If given, the
+        results also report a in AU.
     ldtk_cache : str, optional
         This is the path to cache LDTK files to. If not specified, will
         default to the LDTK default.
@@ -138,7 +201,19 @@ class Retriever:
         lead to ``pandas`` trying to auto detect the delimiter.
     detrending_limits : list, optional
         The bounds on detrending coefficients, given as (lower, upper) pair for
-        each detrending method. If not provided, will default to ±10
+        each detrending method. If not provided, every coefficient is given a
+        uniform prior on ``(-0.1, 0.1)``. This default assumes light curve
+        flux of order unity (detrending is applied before normalisation) and
+        times in days; a warning is raised if it looks unsuitable.
+    a_unit : {'auto', 'AU', 'host_radii'}, optional
+        The unit of the semi-major axis ('a') prior. ``'AU'`` converts it to
+        host radii using ``host_r`` (which must then be given);
+        ``'host_radii'`` uses it as a/R* even if ``host_r`` is given. The
+        default, ``'auto'``, uses host radii when ``host_r`` is None. When
+        ``host_r`` is given it takes a prior centred below 1 to be in AU (a/R*
+        < 1 is unphysical) and anything else to be in host radii, and warns
+        which it chose. Note that v4.3.0 and earlier always treated the prior
+        as AU when ``host_r`` was given.
     error_scaling : bool, optional
             If True, scales the errorbars in the lightcurves following 
             https://emcee.readthedocs.io/en/stable/tutorials/line/
@@ -193,6 +268,7 @@ class Retriever:
         fit_ttv_taylor=False,
         use_differential_evolution=False,
         weighted_uncertainties=True,
+        a_unit='auto',
     ):
 
         ###################
@@ -232,6 +308,10 @@ class Retriever:
         self.host_logg = host_logg
         self.host_z = host_z
         self.host_r = host_r
+        # Unit of the 'a' prior. 'auto' is resolved to 'AU' or 'host_radii'
+        # when the full prior is first built below.
+        self.a_unit = validate_a_unit(
+            a_unit, None if host_r is None else host_r[0])
 
         # Limb darkening things
         self.limb_darkening_model = limb_darkening_model
@@ -333,6 +413,11 @@ class Retriever:
                         raise ValueError(
                             f"Unrecognised detrending method {detrending_method[0]}"
                         )
+            if detrending_limits is None:
+                _check_default_detrending_limits(
+                    self.all_lightcurves, self.detrending_index_array,
+                    detrending_list)
+
         self.normalise_limits=normalise_limits
         # Initialse normalisation in each light curve
         if normalise:
@@ -348,6 +433,9 @@ class Retriever:
         self._full_prior, _ = self._get_priors_and_curves(
             self.all_lightcurves, "independent", detrend=detrend, suppress_warnings=True, normalise=normalise
         )
+        # Use the resolved unit from now on, so it is only inferred (and
+        # warned about) once
+        self.a_unit = self._full_prior.a_unit
 
         # From the full prior, get a bunch of info on numbers of parameters
         # Get the number of parameters in the limb darkening
@@ -1365,6 +1453,7 @@ class Retriever:
                 self.error_scaling,
                 ld_fit_method,
                 self.fit_ttv_taylor,
+                a_unit=self.a_unit,
             )
         else:
             # Reading in from a list
@@ -1385,6 +1474,7 @@ class Retriever:
                 self.error_scaling,
                 self.fit_ttv_taylor,
                 ld_fit_method,
+                a_unit=self.a_unit,
             )
 
         # Set up limb darkening
