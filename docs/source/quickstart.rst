@@ -75,6 +75,9 @@ Let's now imagine we have decided to use a quadratic detrending model, and also 
     host_r = (1.03, 0.05) # Host radius in solar radii - this MUST be supplied if the prior for orbital separation is in AU.
     host_logg = (4.5, 0.1) # log10(suface gravity) in cm/s2
 
+    # The 'a' prior in priors.csv is a/R* (host radii), so say so. Use a_unit='AU' if it is in AU.
+    a_unit = 'host_radii'
+
     # Set up the detrending model
     # We want to use a quadratic (2nd order) model
     detrending_models = [['nth order', 2]]
@@ -83,7 +86,8 @@ Let's now imagine we have decided to use a quadratic detrending model, and also 
     results = run_retrieval('input_data.csv', 'priors.csv', 'filter_profiles.csv',  # Config paths
                             detrending_list=detrending_models,  # Set up detrending models
                             ld_fit_method='coupled'  # Turn on coupled LDC fitting
-                            host_T=host_T, host_logg=host_logg, host_z=host_z, host_r=host_r  # host params)
+                            host_T=host_T, host_logg=host_logg, host_z=host_z, host_r=host_r,  # host params
+                            a_unit=a_unit)  # unit of the 'a' prior
 
 
 ``TransitFit`` outputs
