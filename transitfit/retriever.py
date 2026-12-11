@@ -7,6 +7,7 @@ from dynesty import NestedSampler
 from copy import deepcopy
 import os, csv
 import traceback
+import warnings
 import multiprocessing as mp
 import pandas as pd
 from collections.abc import Iterable
@@ -30,7 +31,8 @@ from .io import (
     read_data_path_array,
 )
 from ._likelihood import LikelihoodCalculator
-from ._utils import  weighted_avg_and_std
+from ._utils import  weighted_avg_and_std, combine_ephemeris
+from ._params import _GaussianParam, _UniformParam
 from .new_error_analysis import get_asymmetric_errors_fitting_mode_all
 from .de import DifferentialEvolutionSampler
 # Parameters and if they are global, filter-specific or lightcurve-specific
@@ -1089,7 +1091,10 @@ class Retriever:
             from all saved samples and z_est is the estimated contribution from
             the remaining volume. The default is `1e-3 * (nlive - 1) + 0.01`.
         """
-        
+        # set by a folded retrieval; cleared so that an earlier run's value
+        # cannot reach this one
+        self._joint_ephemeris = None
+
         # Auto mode detect
         if fitting_mode.lower() == "auto":
             # Generate the basic PriorInfo, needed to calculate how many
@@ -1222,6 +1227,9 @@ class Retriever:
 
         output_handler = OutputHandler(self.all_lightcurves, full_prior, self.host_r,fit_ttv_taylor=self.fit_ttv_taylor, weighted_uncertainties=self.weighted_uncertainties)
 
+        # In folded mode the reported P and t0 must be the ones the curves
+        # were folded with
+        output_handler.joint_ephemeris = getattr(self, "_joint_ephemeris", None)
         output_handler.save_complete_results(
             fitting_mode, full_prior, output_folder, summary_file
         )
@@ -1438,6 +1446,70 @@ class Retriever:
     ##########################################################
     #          LIGHTCURVE MANIPULATION                       #
     ##########################################################
+    def _combine_filter_ephemerides(self, results, priors):
+        """
+        The joint P and t0 of the pre-folding fits. Prints which of the two
+        methods the folding will use.
+
+        Parameters
+        ----------
+        results : array_like, shape (n_filters, )
+            Each entry should be a list of results objects for each batch
+        priors : array_like, shape (n_filters, )
+            Each entry should be a list of PriorInfo objects for each batch
+
+        Returns
+        -------
+        (P, P_err, t0, t0_err), or None if P and t0 are not both fitted as
+        single values with uniform or Gaussian priors (including TTV fits),
+        or the combination fails. P and t0 are then averaged one by one.
+        """
+        try:
+            combined, note = self._joint_P_t0(results, priors)
+        except Exception as error:
+            # never lose a finished set of fits over this step
+            combined, note = None, "the joint combination failed ({!r})".format(error)
+            warnings.warn("Could not combine P and t0 jointly: {!r}".format(error))
+
+        if combined is None:
+            print("P and t0 averaged separately: {}".format(note))
+        else:
+            print("P and t0 combined jointly from {} fits".format(note))
+        return combined
+
+    def _joint_P_t0(self, results, priors):
+        """
+        See _combine_filter_ephemerides. Returns (values, number of fits), or
+        (None, reason) when the joint combination does not apply.
+        """
+        if self.allow_ttv or self.fit_ttv_taylor:
+            return None, "TTV fit"
+
+        fits = []
+        for filter_results, filter_priors in zip(results, priors):
+            for result, prior in zip(filter_results, filter_priors):
+                names = [p[0] for p in prior.fitting_params]
+                if names.count("P") != 1 or names.count("t0") != 1:
+                    return None, "P and t0 are not both fitted"
+                columns = [names.index("P"), names.index("t0")]
+                fits.append((np.asarray(result.samples)[:, columns], result.weights))
+
+        prior_mean, prior_sd = [], []
+        for name in ("P", "t0"):
+            param = priors[0][0].priors[name][None, None, None]
+            if isinstance(param, _GaussianParam):
+                prior_mean.append(param.mean)
+                prior_sd.append(param.stdev)
+            elif isinstance(param, _UniformParam):
+                prior_mean.append(0.0)
+                prior_sd.append(np.inf)
+            else:
+                return None, "the prior on {} is not uniform or Gaussian".format(name)
+
+        mean, covariance = combine_ephemeris(fits, prior_mean, prior_sd)
+        P_err, t0_err = np.sqrt(np.diag(covariance))
+        return (mean[0], P_err, mean[1], t0_err), len(fits)
+
     def _fold_lightcurves(self, results, priors, lightcurves):
         """
         Produces a set of folded lightcurves which can then be fitted across
@@ -1488,6 +1560,10 @@ class Retriever:
 
         combined_results = result_handler.combine_results_dicts(results_dicts)
 
+        # P and t0 must be combined together: see combine_ephemeris. None
+        # when that does not apply, and then they are averaged one by one.
+        self._joint_ephemeris = self._combine_filter_ephemerides(results, priors)
+
         # Get best P value
         if self.allow_ttv:
             # P is fixed
@@ -1513,6 +1589,11 @@ class Retriever:
                 combined_results["t0"][None, None, ei][:, -1],
                 single_val=True,
             )
+
+        if self._joint_ephemeris is not None:
+            best_P, best_P_err, joint_t0, joint_t0_err = self._joint_ephemeris
+            best_t0[:] = joint_t0
+            best_t0_err[:] = joint_t0_err
 
         print("Folding light curves with these parameters:")
         print("P = {} ± {}".format(round(best_P, 8), round(best_P_err, 8)))
