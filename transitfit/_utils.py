@@ -175,6 +175,81 @@ def weighted_avg_and_std(values, weights, axis=-1, single_val=False):
     return np.array(average), np.array(uncertainty)
 
 
+def combine_ephemeris(fits, prior_mean, prior_sd):
+    '''
+    Combines the (P, t0) posteriors of several independent fits which used
+    the same prior.
+
+    P and t0 are strongly correlated in a fit whose data sit far from t0: a
+    single transit N orbits away measures t0 + N*P well, but neither alone.
+    Averaging P and t0 separately loses that, and the result can miss the
+    transit by far more than its timing error. Here each posterior is
+    approximated by a 2D Gaussian, the information each fit adds to the
+    prior is summed, and the prior is counted once.
+
+    Parameters
+    ----------
+    fits : list of (samples, weights)
+        One entry per fit. samples has shape (n_samples, 2), with columns P
+        and t0. weights has shape (n_samples,).
+    prior_mean : array_like, shape (2,)
+        Means of the Gaussian priors on P and t0. Ignored for a parameter
+        with a flat prior.
+    prior_sd : array_like, shape (2,)
+        Standard deviations of the Gaussian priors. np.inf for a flat prior.
+
+    Returns
+    -------
+    mean : np.array, shape (2,)
+        Combined P and t0.
+    covariance : np.array, shape (2, 2)
+
+    Raises
+    ------
+    np.linalg.LinAlgError
+        If a covariance cannot be inverted or the combination does not
+        constrain both parameters.
+    '''
+    prior_sd = np.asarray(prior_sd, dtype=float)
+    gaussian = np.isfinite(prior_sd)
+
+    # Work relative to a reference and in units of a typical width: t0 is
+    # about 2.5 million days and P a few days, known to better than 1e-5.
+    first = np.asarray(fits[0][0], dtype=float)
+    reference = np.where(gaussian, np.asarray(prior_mean, dtype=float),
+                         np.median(first, axis=0))
+    scale = np.where(gaussian, prior_sd, np.std(first, axis=0))
+    if not np.all(scale > 0):
+        raise np.linalg.LinAlgError('P or t0 does not vary in the samples')
+
+    prior_precision = np.diag(gaussian.astype(float))
+    precision = prior_precision.copy()
+    weighted_mean = np.zeros(2)  # the prior mean is zero in these units
+
+    for samples, weights in fits:
+        x = (np.asarray(samples, dtype=float) - reference) / scale
+        w = np.asarray(weights, dtype=float)
+        w = w / w.sum()
+        mean = w @ x
+        covariance = ((x - mean) * w[:, None]).T @ (x - mean)
+        posterior_precision = np.linalg.inv(covariance)
+
+        # What this fit adds to the prior. In a direction the data do not
+        # constrain this is zero, and sampling noise can make it negative.
+        added, directions = np.linalg.eigh(posterior_precision - prior_precision)
+        kept = directions[:, added > 0]
+        precision += (kept * added[added > 0]) @ kept.T
+        weighted_mean += kept @ (kept.T @ (posterior_precision @ mean))
+
+    if not np.all(np.linalg.eigvalsh(precision) > 0):
+        raise np.linalg.LinAlgError('The fits do not constrain both P and t0')
+
+    covariance = np.linalg.inv(precision)
+    mean = covariance @ weighted_mean
+
+    return reference + scale * mean, covariance * np.outer(scale, scale)
+
+
 def AU_to_host_radii(a, R, a_err=0, R_err=0, calc_err=False):
     '''
     Converts a number in AU to a value in host radii when given the host

@@ -56,6 +56,8 @@ class OutputHandler:
         self.batman_initialised = False
         self.fit_ttv_taylor=fit_ttv_taylor
         self.params_shifted_ttv=False
+        # (P, P_err, t0, t0_err) set by a folded retrieval
+        self.joint_ephemeris = None
         self.weighted_uncertainties=weighted_uncertainties
 
         self.global_params = []
@@ -964,6 +966,13 @@ class OutputHandler:
                         break
                     else:
                         best_model_dict[param][i] = weighted_avg_and_std(param_results[:, 0], param_results[:,1], single_val=True)
+
+        if mode == 'folded' and self.joint_ephemeris is not None:
+            # Averaging the filters' P and t0 one by one, as above, would not
+            # give the ephemeris the curves were folded with
+            P, P_err, t0, t0_err = self.joint_ephemeris
+            best_model_dict['P'][None, None, None] = (P, P_err)
+            best_model_dict['t0'][None, None, None] = (t0, t0_err)
 
         self.best_model = best_model_dict
 
