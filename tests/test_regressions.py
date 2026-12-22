@@ -15,7 +15,9 @@ from transitfit import Retriever
 from transitfit._likelihood import LikelihoodCalculator
 from transitfit.io import parse_filter_list, process_ldc_priors, _read_data_txt
 from transitfit.lightcurve import LightCurve
-from transitfit._utils import weighted_avg_and_std
+from transitfit._utils import weighted_avg_and_std, weighted_quantiles, host_radii_to_AU
+from transitfit._paramarray import ParamArray
+from transitfit.output_handler import OutputHandler, Results
 from transitfit.detrending_funcs import NthOrderDetrendingFunction
 from transitfit.ttv_fitting import get_time_duration, taylor_series
 from transitfit import priorinfo as priorinfo_module
@@ -273,3 +275,53 @@ def test_L4_ttv_taylor_does_not_grow_module_list(datadir, quiet):
     for _ in range(2):
         _ttv_retriever(datadir, quiet, ['p_prime', 'uniform', -1e-2, 1e-2, np.nan])
     assert priorinfo_module._global_params == before
+
+
+# ------------------------------------- weights of the posterior quantiles
+def _nested_like_samples(n=100000):
+    '''
+    Samples drawn evenly over a wide prior, with the weights of a Gaussian
+    posterior (4.3 +/- 0.5 and 80 +/- 2), as dynesty returns them
+    '''
+    rng = np.random.default_rng(3)
+    samples = np.column_stack([rng.uniform(2, 10, n), rng.uniform(70, 90, n)])
+    logwt = -0.5 * (((samples[:, 0] - 4.3)/0.5)**2 + ((samples[:, 1] - 80)/2)**2)
+    return samples, logwt
+
+
+def test_median_and_percentiles_use_the_sample_weights():
+    samples, logwt = _nested_like_samples()
+    sampler = types.SimpleNamespace(results=types.SimpleNamespace(
+        samples=samples, logwt=logwt, logl=logwt))
+    r = Results(sampler)
+
+    # 16th and 84th percentiles of a Gaussian are 0.994 sigma from the middle
+    sigma = np.array([0.5, 2])
+    assert r.median/sigma == pytest.approx(np.array([4.3, 80])/sigma, abs=0.05)
+    assert r.lower_err/sigma == pytest.approx([0.994, 0.994], abs=0.05)
+    assert r.upper_err/sigma == pytest.approx([0.994, 0.994], abs=0.05)
+    assert r.per_16 == pytest.approx(r.median - r.lower_err)
+    assert r.per_84 == pytest.approx(r.median + r.upper_err)
+
+
+def test_weighted_quantiles_with_equal_weights_are_the_usual_ones():
+    x = np.random.default_rng(1).exponential(size=(50001, 1))
+    q = weighted_quantiles(x, np.ones(len(x)), [0.16, 0.5, 0.84])
+    assert q[:, 0] == pytest.approx(np.percentile(x, [16, 50, 84]), abs=1e-3)
+
+
+@pytest.mark.parametrize('batched', [True, False])
+def test_error_on_a_in_AU_comes_from_the_error_on_a(batched):
+    # best, median, lower error, upper error, uncertainty
+    entry = [14.67, 14.44, 0.3, 0.2, 0.234]
+    a = ParamArray('a', (1, 1, 1), False, False, False)
+    a[0, 0, 0] = np.array([entry])
+
+    handler = OutputHandler.__new__(OutputHandler)
+    handler.host_r = (0.547, 0.027)
+    df = handler._results_dict_to_dataframe({'a': a}, batched).set_index('Parameter')
+
+    expected = host_radii_to_AU(14.67, 0.547, 0.234, 0.027, True)
+    assert df.loc['a/r*', 'Error'] == pytest.approx(0.234)
+    assert df.loc['a/AU', 'Best'] == pytest.approx(expected[0])
+    assert df.loc['a/AU', 'Error'] == pytest.approx(expected[1])
