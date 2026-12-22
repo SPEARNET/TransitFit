@@ -96,6 +96,42 @@ def get_normalised_weights(results):
     return np.exp(results.logwt - results.logwt.max())/np.sum(np.exp(results.logwt - results.logwt.max()))
 
 
+def weighted_quantiles(samples, weights, q):
+    '''
+    Quantiles of weighted samples, one parameter in each column
+
+    The samples of a nested sampling run are not equally likely: most of them
+    were drawn far from the peak of the posterior and have weights close to 0.
+    np.median and np.percentile ignore this.
+
+    Parameters
+    ----------
+    samples : array_like, shape (n_samples, n_params)
+        The samples
+    weights : array_like, shape (n_samples,)
+        The weight of each sample. They do not need to be normalised.
+    q : array_like, shape (n_quantiles,)
+        The quantiles to find, each between 0 and 1
+
+    Returns
+    -------
+    quantiles : np.array, shape (n_quantiles, n_params)
+        The quantiles of each parameter
+    '''
+    samples = np.asarray(samples, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+
+    quantiles = np.zeros((len(q), samples.shape[1]))
+    for i in range(samples.shape[1]):
+        order = np.argsort(samples[:, i])
+        w = weights[order]
+        # Each sample sits in the middle of its own weight
+        cdf = (np.cumsum(w) - 0.5 * w) / np.sum(w)
+        quantiles[:, i] = np.interp(q, cdf, samples[order, i])
+
+    return quantiles
+
+
 def get_covariance_matrix(results):
     '''
     Gets a covariance matrix from Dynesty results

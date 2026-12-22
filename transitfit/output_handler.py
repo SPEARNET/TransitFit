@@ -21,7 +21,7 @@ from matplotlib.colors import to_rgb
 from matplotlib import colors
 
 from .retriever import global_params, filter_dependent_params, lightcurve_dependent_params
-from ._utils import weighted_avg_and_std, host_radii_to_AU, get_normalised_weights, get_covariance_matrix
+from ._utils import weighted_avg_and_std, host_radii_to_AU, get_normalised_weights, get_covariance_matrix, weighted_quantiles
 from ._paramarray import ParamArray
 from .lightcurve import LightCurve
 from .new_error_analysis import get_asymmetric_errors_updated, get_error_from_binned_lkl, get_quantiles_on_best_val, find_avg_binned_likelihood, get_std_on_best_val_weighted
@@ -1245,7 +1245,7 @@ class OutputHandler:
                                 # results from 'all' mode
                                 a_AU, a_AU_err = host_radii_to_AU(results_dict[param][i][0][0],
                                                                   self.host_r[0],
-                                                                  results_dict[param][i][0][1],
+                                                                  results_dict[param][i][0][-1],
                                                                   self.host_r[1], True)
                             else:
                                 a_AU, a_AU_err = host_radii_to_AU(results_dict[param][i][0],
@@ -1265,7 +1265,7 @@ class OutputHandler:
                                 # Put a into AU as well
                                 a_AU, a_AU_err = host_radii_to_AU(results_dict[param][i][bi][0],
                                                                   self.host_r[0],
-                                                                  results_dict[param][i][bi][1],
+                                                                  results_dict[param][i][bi][-1],
                                                                   self.host_r[1], True)
                                 vals_arr = np.append(vals_arr, np.array([['a/AU', tidx, fidx, eidx, bi, a_AU, a_AU_err]]), axis=0)
 
@@ -1545,9 +1545,8 @@ class Results:
 
         # Get the 16th and 84th percentiles to use as upper and lower errors
         # This is arguably better than using the covariances(???)
-        median = np.median(results.samples, axis=0)
-        per_16 = np.percentile(results.samples, 16, axis=0)
-        per_84 = np.percentile(results.samples, 84, axis=0)
+        # Nested samples have to be weighted, as for the covariance above
+        per_16, median, per_84 = weighted_quantiles(results.samples, self.weights, [0.16, 0.5, 0.84])
 
         self.median = median
         self.lower_err = abs(median - per_16)
